@@ -31,6 +31,40 @@ class BrowserUnavailable(ValueError):
     pass
 
 
+class LoginRequired(BrowserUnavailable):
+    """The MobaCal session needs a fresh login before anything can be retried."""
+
+
+UNVERIFIED = {"account_unverified", "patient_unverified", "form_unverified", "unverified",
+              "approval_rejected", "invalid_request"}
+
+
+def submit_document(browser, record, persist, request):
+    """Create one document chart, or verify it after an earlier attempt of unknown outcome.
+
+    record["status"] is "attempted" while a save may have happened; persist() stores it first, so a
+    crash never leads to a second document. Returns None when verified, otherwise a review reason
+    ("browser" or "save"). Raises LoginRequired when nothing was saved and a retry is safe.
+    """
+    ambiguous = record["status"] == "attempted"
+    action = "verify" if ambiguous else "create"
+    if not ambiguous:
+        record["status"] = "attempted"
+        persist()
+    result = browser.run(action, **request)["status"]
+    if result == "verified":
+        return None
+    if result in TEMPORARY_BROWSER:
+        if not ambiguous:
+            record["status"] = "pending"  # The browser returned before reaching save.
+        raise LoginRequired
+    if ambiguous:
+        return "save"
+    if result in UNVERIFIED:
+        return "browser"
+    return "save"
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -245,26 +279,11 @@ class MovacalQueue:
                             for file in files):
             return "extraction"
 
-        ambiguous = record["status"] == "attempted"
-        action = "verify" if ambiguous else "create"
-        if not ambiguous:
-            record["status"] = "attempted"
-            write_json(path, job)
-        result = self.browser.run(
-            action, patient=record["patient"], reference=record["reference"], date=date,
-            body=body, images=record["images"], files=[str(file) for file in files],
-            attachment_dir=str(directory),
-        )["status"]
-        if result == "verified":
-            return None
-        if result in TEMPORARY_BROWSER:
-            if not ambiguous:
-                record["status"] = "pending"  # The browser returned before reaching save.
+        request = dict(patient=record["patient"], reference=record["reference"], date=date,
+                       body=body, images=record["images"], files=[str(file) for file in files],
+                       attachment_dir=str(directory))
+        try:
+            return submit_document(self.browser, record, lambda: write_json(path, job), request)
+        except LoginRequired:
             job["last_error"] = "login"
-            raise BrowserUnavailable
-        if ambiguous:
-            return "save"
-        if result in {"account_unverified", "patient_unverified", "form_unverified", "unverified",
-                      "approval_rejected", "invalid_request"}:
-            return "browser"
-        return "save"
+            raise

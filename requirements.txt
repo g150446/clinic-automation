@@ -1,0 +1,2 @@
+slack_bolt>=1.21
+pymupdf>=1.24

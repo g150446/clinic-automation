@@ -163,6 +163,82 @@ launchctl bootout gui/$(id -u)/jp.clinic.visit-karte-check        # 停止
 
 Mac がスリープしている間（ふたを閉じたときなど）は起動も確認も止まり、復帰後に遅れて行います。時刻どおりに確認するには、電源につないでスリープさせないでください。node を入れ直してフォルダーが変わったら、登録し直してください。
 
+## capture_server.py（スマホで撮影した書類の受信・振り分け・Slack 承認）
+
+Android アプリ [clinic-capture-android](../clinic-capture-android) で撮った写真とコメントを Tailscale 経由で受け取ります。LLM が送り先（診療・会計・クリニックの書類）と内容を推測し、プライベートチャンネル #capture-approval に**文字だけ**で投稿します（写真は Slack に上げません）。承認されたものだけを処理します。
+
+- **診療**（`handler: movacal`）：皮膚所見、他院の採血、医療保険・介護保険の書類（介護認定結果通知・保険証など）をモバカルの文書カルテに登録し、写真を添付します。患者は Caravan の名簿と当日の訪問予定から候補を出し、Slack で選びます。FAX と同じ ehr-browser のセッションを使い、ehr-browser は `PHOTO-` の登録識別子に対応した版が必要です。
+- **会計**（`handler: accounting`）：`会計関連/<区分>/日付_取引先_金額.jpg` に保存し、隣に freee の取引の下書き（`.json`）を置きます。freee にはまだ登録しません。
+- **クリニックの書類**（`handler: archive`）：`~/Documents/clinic/<区分のフォルダー>/日付_題名.jpg` に保存します。
+
+Slack の投稿では、送り先・区分・患者の選択、「修正」（日付・患者名・本文・金額などをモーダルで直す）、「承認」「却下」ができます。操作できるのは `CAPTURE_SLACK_APPROVERS` の人だけです。結果は投稿のスレッドに書きます。却下した写真は30日後、処理済みの写真は30日後に `capture/` から削除します。
+
+### 送り先と保存場所の変更
+
+`capture_destinations.json`（`capture_destinations.example.json` をコピー）で、送り先・区分・LLM 向けの説明・保存先（`root`）・フォルダー（`path`）・ファイル名（`filename`）を変えられます。テンプレートに使える値は `{date} {year} {month} {category} {folder} {title} {vendor} {amount}` です。ファイルは処理のたびに読み直すので、再起動は要りません。書き間違えたときは前の設定のまま動き、Slack に知らせます。
+
+保存したファイルは `capture/ledger.jsonl` に記録しています。フォルダーの構成を変えたあと、すでに保存したファイルも新しい構成に移すには次を実行します。
+
+```sh
+.venv/bin/python capture_relocate.py --dry-run   # 移動先を確認
+.venv/bin/python capture_relocate.py             # 移動
+```
+
+### LLM
+
+既定は FAX と同じ Codex（ChatGPT のプランでログインした Codex CLI。API キーは不要）です。`.env` の `CAPTURE_LLM=agy` で Antigravity CLI（Google AI Pro）に切り替えられます。agy は、ヘッドレス実行（`agy -p`）で画像を読めることをサンプル画像で確認してから使ってください（一度 `agy` を対話で起動してログインが必要です）。どちらも個人向けプランのため、Codex（ChatGPT の設定）と agy（Settings）の両方で、データをモデルの改善に使う設定をオフにしてください。
+
+### 準備
+
+1. `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt`
+2. `cp capture_destinations.example.json capture_destinations.json`（必要なら編集）
+3. Slack アプリ「撮影承認」を作ります。https://api.slack.com/apps →「Create New App」→「From a manifest」に次を貼り付けます。
+
+   ```yaml
+   display_information:
+     name: 撮影承認
+   features:
+     bot_user:
+       display_name: capture-bot
+   oauth_config:
+     scopes:
+       bot: [chat:write, groups:write, groups:read]
+   settings:
+     interactivity:
+       is_enabled: true
+     org_deploy_enabled: false
+     socket_mode_enabled: true
+   ```
+
+   「Install to Workspace」でインストールし、Bot User OAuth Token（`xoxb-…`）を `CAPTURE_SLACK_BOT_TOKEN` に設定します。「Basic Information → App-Level Tokens」で `connections:write` のトークン（`xapp-…`）を作り、`CAPTURE_SLACK_APP_TOKEN` に設定します。
+4. プライベートチャンネル #capture-approval を bot に作らせ、承認する人を招きます（`U…` は Slack のプロフィール →「︙」→「メンバー ID をコピー」）。表示された `C…` を `CAPTURE_SLACK_CHANNEL_ID` に、`U…` を `CAPTURE_SLACK_APPROVERS` に設定します。
+
+   ```sh
+   .venv/bin/python -c "
+   import os; from fax_watcher import load_env; from pathlib import Path; load_env(Path('.env'))
+   from slack_sdk import WebClient; c = WebClient(os.environ['CAPTURE_SLACK_BOT_TOKEN'])
+   ch = c.conversations_create(name='capture-approval', is_private=True)['channel']['id']
+   c.conversations_invite(channel=ch, users='U0123456789'); print(ch)"
+   ```
+5. `CAPTURE_BIND`（`tailscale ip -4` の値）を `.env` に設定します。トークンはありません。接続してきた端末を `tailscale whois` で調べ、Mac と同じ Tailscale ユーザーの端末（タグ付きのサーバーを除く）だけを受け付けます。さらに絞るときは `CAPTURE_DEVICES` に端末名を書きます。`tailscale` が `/usr/local/bin` にないときは `TAILSCALE_PATH` を設定します。
+6. 起動して動作を確かめます：`.venv/bin/python capture_server.py`。別の端末から `curl http://<Mac の名前>:8765/api/health`。
+7. スマホのアプリの設定には、Mac の名前（`tailscale status` の1列目。例 `my-mac`）だけを入れます。
+
+### launchd で常駐させる（macOS）
+
+```sh
+NODE_BIN=$(dirname "$(which node)")
+sed -e "s#/path/to/clinic-automation#$PWD#g" -e "s#/path/to/node/bin#$NODE_BIN#" -e "s#/Users/you#$HOME#" \
+  launchd/jp.clinic.capture-server.plist.example > ~/Library/LaunchAgents/jp.clinic.capture-server.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jp.clinic.capture-server.plist
+tail -f capture/server.log
+launchctl bootout gui/$(id -u)/jp.clinic.capture-server           # 停止
+```
+
+plist の PATH には `tailscale`（`/usr/local/bin`）と `codex`（`~/.local/bin`）のある場所も入れてください。
+
+Slack のボタン操作は Socket Mode の接続を通って届くため、Mac が停止・スリープしている間に押したボタンは届かず、あとから送り直されることもありません。Slack との接続が2分以上切れたままになると、サーバーは自分で終了し、launchd が起動し直します。起動して接続できたときに承認待ちがあれば、#capture-approval に各投稿へのリンクをまとめて知らせるので、もう一度押してください（同じ承認待ちは6時間は繰り返し知らせません）。スマホからの送信は、Mac が戻るまでスマホ側で待って自動で再送します。
+
 ## 注意
 
-`info.txt`・`.env`・`mail/`・`fax/`・PDF・メールファイルは認証情報や患者情報を含むため `.gitignore` で除外しています。
+`info.txt`・`.env`・`mail/`・`fax/`・`capture/`・PDF・メールファイル・画像は認証情報や患者情報を含むため `.gitignore` で除外しています。

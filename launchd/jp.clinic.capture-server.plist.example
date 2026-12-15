@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>jp.clinic.capture-server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/clinic-automation/.venv/bin/python</string>
+    <string>-u</string>
+    <string>/path/to/clinic-automation/capture_server.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/clinic-automation</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/path/to/node/bin:/Users/you/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>StandardOutPath</key>
+  <string>/path/to/clinic-automation/capture/server.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/clinic-automation/capture/server.log</string>
+</dict>
+</plist>
