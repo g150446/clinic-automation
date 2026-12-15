@@ -1,0 +1,270 @@
+"""Durable FAX-to-Movacal queue, isolated from mail and Slack delivery."""
+
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from fax_codex import Codex, executable
+from fax_documents import NeedsReview, extract_records, name_key
+from fetch_lolipop_mail import save_file
+
+
+MAX_ATTEMPTS = 3
+RETRY_INTERVAL = 60
+REVIEWS = {
+    "selection": "患者を一意に照合できません",
+    "extraction": "患者別の画像または文字起こしを確認できません",
+    "browser": "モバカルの画面または入力内容を確認できません",
+    "login": "ehr-browserのモバカル専用セッションでログインを確認してください",
+    "save": "文書カルテの保存結果を確認してください（二重登録防止のため再作成していません）",
+    "runtime": "FAXの抽出またはモバカルとの接続が繰り返し失敗しました",
+}
+TEMPORARY_BROWSER = {"login_required"}
+
+
+class BrowserUnavailable(ValueError):
+    pass
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    save_file(path, json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def resolve_patient(identity, candidates):
+    exact = {}
+    for candidate in candidates:
+        if name_key(candidate["name"]) == name_key(identity["name"]):
+            if (not re.fullmatch(r"[0-9]+", candidate["id"])
+                    or not re.fullmatch(r"[0-9]{6}", candidate["patient_number"])):
+                return None
+            if candidate["id"] in exact and candidate != exact[candidate["id"]]:
+                return None
+            exact[candidate["id"]] = candidate
+    identifiers = {key: identity[key] for key in ("birth_date", "patient_number") if identity[key]}
+    matches = [candidate for candidate in exact.values()
+               if all(candidate[key] == value for key, value in identifiers.items())]
+    if len(matches) != 1:
+        return None
+    # An incomplete candidate could still be the intended same-name patient.
+    if any(candidate != matches[0]
+           and all(candidate[key] in ("", value) for key, value in identifiers.items())
+           for candidate in exact.values()):
+        return None
+    return matches[0]
+
+
+class EhrBrowser:
+    def __init__(self, binary, base, clinic):
+        self.binary = binary
+        self.base = base
+        self.clinic = clinic
+
+    def run(self, action, **data):
+        payload = dict(data, action=action, base=self.base, clinic=self.clinic)
+        env = {key: os.environ[key] for key in (
+            "HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "DISPLAY", "XAUTHORITY",
+            "EHR_AGENT_BROWSER_PATH", "EHR_CHROMIUM_PATH",
+        )
+               if key in os.environ}
+        try:
+            binary = executable("ehr-browser", self.binary)
+        except ValueError as exc:
+            raise BrowserUnavailable(str(exc)) from None
+        try:
+            result = subprocess.run(
+                [binary, "mobacal", "fax", "--stdio"], input=json.dumps(payload, ensure_ascii=False),
+                text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=120, check=True, env=env,
+            )
+            answer = json.loads(result.stdout)
+            if isinstance(answer, dict) and isinstance(answer.get("status"), str):
+                if answer["status"] not in {"runtime_error", "session_busy", "backend_unavailable"}:
+                    return answer
+                if action == "check":
+                    return answer
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        raise BrowserUnavailable("ehr-browser のモバカル操作が完了しませんでした。")
+
+
+class MovacalQueue:
+    def __init__(self, root, start, browser, codex_path, codex_model=None):
+        self.root = root
+        self.start = start
+        self.browser = browser
+        self.codex_path = codex_path
+        self.codex_model = codex_model
+
+    @classmethod
+    def from_env(cls, out_dir):
+        activation = os.environ.get("FAX_MOVACAL_FROM", "").strip()
+        if not activation:
+            return None
+        try:
+            start = datetime.fromisoformat(activation)
+        except ValueError:
+            raise ValueError("FAX_MOVACAL_FROM にタイムゾーン付きの受信開始日時を指定してください。") from None
+        if start.utcoffset() is None or "T" not in activation:
+            raise ValueError("FAX_MOVACAL_FROM にタイムゾーン付きの受信開始日時を指定してください。")
+        clinic = os.environ.get("FAX_MOVACAL_CLINIC", "").strip()
+        base = os.environ.get("FAX_MOVACAL_URL", "https://s2.movacal.net/25.6/").strip()
+        if not clinic or not re.fullmatch(r"https://s2\.movacal\.net/25\.\d+/", base):
+            raise ValueError("モバカルの医院名・URLを確認してください。")
+        browser = EhrBrowser(os.environ.get("EHR_BROWSER_PATH"), base, clinic)
+        return cls(out_dir / "movacal", start, browser, os.environ.get("CODEX_PATH"),
+                   os.environ.get("FAX_CODEX_MODEL") or None)
+
+    def check(self):
+        import pymupdf  # noqa: F401 — require the rasterizer under the launchd Python
+        status = self.browser.run("check")["status"]
+        if status != "ok":
+            return status
+        with Codex(executable("codex", self.codex_path), self.codex_model):
+            pass
+        return status
+
+    def enqueue(self, uid_key, part, received, pdf_path):
+        if received < self.start:
+            return
+        identifier = "FAX-" + sha256(f"{uid_key}:{part}".encode()).hexdigest()[:24]
+        path = self.root / f"{identifier}.json"
+        if not path.exists() and not path.with_suffix(".done").exists():
+            write_json(path, {"reference": identifier, "received": received.isoformat(),
+                              "pdf": str(pdf_path), "status": "pending"})
+
+    def drain(self, notify, log, stop=None):
+        now = time.time()
+        for path in sorted(self.root.glob("FAX-*.json")):
+            if stop is not None and stop.is_set():
+                break
+            try:
+                job = read_json(path)
+                if (job["status"] != "done" and job.get("retry_after", 0) <= now
+                        and datetime.fromisoformat(job["received"]) >= self.start):
+                    self.advance(path, job, notify)
+                    if job["status"] == "done":
+                        saved = sum(record["status"] == "done" for record in job.get("records", []))
+                        log(f"モバカル {path.stem}: 登録確認 {saved}件、要確認 {'あり' if job.get('reviews') else 'なし'}。")
+                if job["status"] == "done":
+                    path.replace(path.with_suffix(".done"))
+            except Exception as exc:
+                # Raw subprocess errors and malformed model responses can contain patient data.
+                log(f"モバカル FAX {path.stem}: 処理を継続できません（{type(exc).__name__}）。")
+
+    def advance(self, path, job, notify):
+        if job["status"] != "notify":
+            try:
+                self.process(path, job)
+            except NeedsReview:
+                job.setdefault("reviews", []).append("extraction")
+            except Exception:
+                job["attempts"] = job.get("attempts", 0) + 1
+                if job["attempts"] < MAX_ATTEMPTS:
+                    job["retry_after"] = time.time() + RETRY_INTERVAL
+                    write_json(path, job)
+                    return
+                reason = job.get("last_error", "runtime")
+                if any(record["status"] == "attempted" for record in job.get("records", [])):
+                    reason = "save"
+                job.setdefault("reviews", []).append(reason)
+
+            job["status"] = "notify" if job.get("reviews") else "done"
+            write_json(path, job)
+        if job["status"] == "notify":
+            received = datetime.fromisoformat(job["received"])
+            reasons = "。".join(REVIEWS[reason] for reason in dict.fromkeys(job["reviews"]))
+            notify(f":warning: FAXの文書カルテ登録は要確認です（{received:%m/%d %H:%M} 受信、"
+                   f"`{job['reference']}`）。{reasons}。")
+            job["status"] = "done"
+            write_json(path, job)
+
+    def process(self, path, job):
+        job.pop("last_error", None)
+        directory = path.with_suffix("")
+        if "records" not in job:
+            with Codex(executable("codex", self.codex_path), self.codex_model) as codex:
+                records, review = extract_records(Path(job["pdf"]), directory, job["reference"], codex)
+            job["records"] = records
+            if review:
+                job.setdefault("reviews", []).append("extraction")
+            write_json(path, job)
+
+        retry = False
+        for record in job["records"]:
+            if record["status"] in {"done", "review"}:
+                continue
+            try:
+                reason = self.process_record(path, job, record)
+            except BrowserUnavailable:
+                retry = True
+                continue
+            if reason:
+                record["status"] = "review"
+                job.setdefault("reviews", []).append(reason)
+            else:
+                record["status"] = "done"
+            write_json(path, job)
+        if retry:
+            raise BrowserUnavailable("再試行する文書カルテがあります。")
+
+    def process_record(self, path, job, record):
+        if "patient" not in record:
+            search = self.browser.run("search", name=record["identity"]["name"])
+            if search["status"] in TEMPORARY_BROWSER:
+                job["last_error"] = "login"
+                raise BrowserUnavailable
+            if search["status"] != "ok":
+                return "browser"
+            patient = resolve_patient(record["identity"], search["candidates"])
+            if patient is None:
+                return "selection"
+            record["patient"] = patient
+
+        received = datetime.fromisoformat(job["received"])
+        header = [f"FAX受信 {received:%Y-%m-%d %H:%M}（日本時間）"]
+        if record["sender"].strip():
+            header.append(f"差出人 {record['sender'].strip()}")
+        if record["document_type"].strip():
+            header.append(f"文書種別 {record['document_type'].strip()}")
+        header.append(f"登録識別子 {record['reference']}")
+        date = received.date().isoformat()
+        body = "\n".join(header) + "\n\n" + record["text"].strip()
+        directory = path.with_suffix("").resolve()
+        files = [directory / name for name in record["images"]]
+        if not files or any(file.parent != directory or not file.is_file()
+                            or not re.fullmatch(re.escape(record["reference"]) + r"-\d{3}\.png", file.name)
+                            for file in files):
+            return "extraction"
+
+        ambiguous = record["status"] == "attempted"
+        action = "verify" if ambiguous else "create"
+        if not ambiguous:
+            record["status"] = "attempted"
+            write_json(path, job)
+        result = self.browser.run(
+            action, patient=record["patient"], reference=record["reference"], date=date,
+            body=body, images=record["images"], files=[str(file) for file in files],
+            attachment_dir=str(directory),
+        )["status"]
+        if result == "verified":
+            return None
+        if result in TEMPORARY_BROWSER:
+            if not ambiguous:
+                record["status"] = "pending"  # The browser returned before reaching save.
+            job["last_error"] = "login"
+            raise BrowserUnavailable
+        if ambiguous:
+            return "save"
+        if result in {"account_unverified", "patient_unverified", "form_unverified", "unverified",
+                      "approval_rejected", "invalid_request"}:
+            return "browser"
+        return "save"

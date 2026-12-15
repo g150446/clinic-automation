@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>jp.clinic.visit-karte-check</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/python3</string>
+    <string>-u</string>
+    <string>/path/to/clinic-automation/visit_karte_check.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/clinic-automation</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/path/to/node/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>8</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/path/to/clinic-automation/fax/visit-check.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/clinic-automation/fax/visit-check.log</string>
+</dict>
+</plist>

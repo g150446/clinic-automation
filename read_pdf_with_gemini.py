@@ -71,7 +71,7 @@ def chat(messages, model, api_key, timeout=180):
     return content
 
 
-def transcribe(pdf_path, model, api_key):
+def transcribe(pdf_path, model, api_key, prompt=TRANSCRIPTION_PROMPT):
     try:
         pdf_bytes = pdf_path.read_bytes()
     except OSError as exc:
@@ -81,7 +81,7 @@ def transcribe(pdf_path, model, api_key):
 
     encoded_pdf = base64.b64encode(pdf_bytes).decode("ascii")
     messages = [
-        {"role": "system", "content": TRANSCRIPTION_PROMPT},
+        {"role": "system", "content": prompt},
         {
             "role": "user",
             "content": [
