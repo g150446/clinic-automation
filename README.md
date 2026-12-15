@@ -87,7 +87,7 @@ python3 fax_watcher.py          # 常駐（Ctrl+C で終了）
 
 要約には患者名などが含まれることがあるため、#FAX はプライベートチャンネルにすることをおすすめします。
 
-同じ bot は、電話の要約の #tel への投稿にも使っています（`asterisk-voice-ai` の `bridge/call-notifier.js`。投稿するのは電話サーバー dev-g3plus のブリッジで、トークンを `/etc/default/voice-ai-bridge` の `SLACK_BOT_TOKEN` にも設定します）。bot の名前は「Basic Information → Display Information」と「App Home」で変えられ、トークンは変わりません。
+同じ bot トークンは、電話の要約の #tel への投稿にも使っています。トークンを作り直したら、電話サーバー側の設定も更新してください。bot の名前は「Basic Information → Display Information」と「App Home」で変えられ、トークンは変わりません。
 
 ### モバカルへの文書カルテ登録（オプション）
 
