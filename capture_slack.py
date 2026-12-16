@@ -10,7 +10,7 @@ import json
 import threading
 import time
 
-from capture_destinations import ConfigError, render
+from capture_destinations import ConfigError, folder_choice, render
 from capture_handlers import decided, file_values
 from capture_triage import ROTATIONS
 
@@ -22,6 +22,7 @@ STATUS = {
     "rejected": ":wastebasket: 却下",
 }
 EDITABLE = {"proposed", "review"}
+NEW_FOLDER = "__new__"
 MAX_TEXT = 2900
 
 
@@ -60,7 +61,8 @@ def blocks(job, destinations):
     taken = job["taken_at"][5:16].replace("-", "/").replace("T", " ")
     body = [
         mrkdwn(f"*:camera: 撮影データ* {taken}・{len(job['photos'])}枚\n*コメント*\n{quoted(job.get('comment', ''))}"),
-        mrkdwn(f"*送り先* {label} ／ *区分* {decision['category']} ／ "
+        mrkdwn(f"*送り先* {label} ／ *区分* {decision['category']}"
+               + ("（新規フォルダを作成）" if decision.get("new_folder") else "") + " ／ "
                f"*確からしさ* {CONFIDENCE.get(decision.get('confidence'), '-')}\n"
                f"*理由* {decision.get('reason') or '-'}\n*要約* {decision.get('summary') or '-'}"),
     ]
@@ -93,13 +95,19 @@ def blocks(job, destinations):
     if job["status"] in EDITABLE and destination is not None:
         if job["status"] == "review":
             body.append(mrkdwn(f":warning: *要確認* {job.get('result', '')}"))
+        categories = [option(name, name) for name in destination["categories"]]
+        current = option(decision["category"], decision["category"])
+        if decision.get("new_folder"):
+            current = option(f"{decision['category']}（新規フォルダ）", decision["category"])
+            categories.append(current)
+        if destination.get("new_folders"):
+            categories.append(option("＋ 新規フォルダ作成…", NEW_FOLDER))
         controls = [
             {"type": "static_select", "action_id": "destination", "placeholder": plain("送り先"),
              "initial_option": option(destination["label"], destination["id"]),
              "options": [option(d["label"], d["id"]) for d in destinations.values()][:100]},
             {"type": "static_select", "action_id": "category", "placeholder": plain("区分"),
-             "initial_option": option(decision["category"], decision["category"]),
-             "options": [option(name, name) for name in destination["categories"]][:100]},
+             "initial_option": current, "options": categories[-100:]},
         ]
         candidates = decision.get("patients") or []
         if destination["handler"] == "movacal" and candidates:
@@ -279,6 +287,29 @@ def edit_view(job, destinations):
             "blocks": inputs}
 
 
+def folder_view(job):
+    decision = decided(job)
+    element = {"type": "plain_text_input", "action_id": "value", "max_length": 40,
+               "placeholder": plain("例: 〇〇関連")}
+    if decision.get("new_folder"):
+        element["initial_value"] = decision["new_folder"]
+    return {"type": "modal", "callback_id": "new_folder", "private_metadata": job["id"],
+            "title": plain("新規フォルダ作成"), "submit": plain("決定"), "close": plain("戻る"),
+            "blocks": [{"type": "input", "block_id": "folder", "label": plain("フォルダ名"),
+                        "hint": plain("保存先の下に作ります。承認して保存すると次回から選択肢に出ます。"),
+                        "element": element}]}
+
+
+def submitted_folder(view, destination):
+    """(edits, errors) from the new-folder modal."""
+    name = view["state"]["values"]["folder"]["value"].get("value") or ""
+    choice = folder_choice(destination, name)
+    if choice is None:
+        return {}, {"folder": "フォルダ名を入れてください"}
+    category, is_new = choice
+    return {"category": category, "new_folder": category if is_new else ""}, {}
+
+
 def submitted_edits(view, job):
     """(edits, errors) from a submitted edit modal."""
     decision = decided(job)
@@ -352,7 +383,7 @@ def register(app, store, destinations, directory, approvers, wake, notifier):
         def update(job):
             decision = decided(job)
             job["edits"].update(destination=target["id"], category=next(iter(target["categories"])),
-                                patient=None, patient_choice=None)
+                                patient=None, patient_choice=None, new_folder="")
             if target["handler"] == "movacal" and not decision.get("patients") and directory:
                 job["edits"]["patients"] = directory.candidates(
                     decision.get("patient_name", ""), decision["document_date"],
@@ -362,9 +393,36 @@ def register(app, store, destinations, directory, approvers, wake, notifier):
     @app.action("category")
     def on_category(ack, body, action, client):
         ack()
-        if allowed(body, client):
-            value = action["selected_option"]["value"]
-            change(job_id(body), lambda job: job["edits"].update(category=value))
+        if not allowed(body, client):
+            return
+        value = action["selected_option"]["value"]
+        capture_id = job_id(body)
+        if value == NEW_FOLDER:
+            job = store.read(capture_id)
+            if job and job["status"] in EDITABLE:
+                client.views_open(trigger_id=body["trigger_id"], view=folder_view(job))
+            return
+
+        def update(job):
+            if value == decided(job).get("new_folder"):
+                return False  # re-selected the pending new folder
+            job["edits"].update(category=value, new_folder="")
+        change(capture_id, update)
+
+    @app.view("new_folder")
+    def on_folder_submit(ack, body, view):
+        job = store.read(view["private_metadata"])
+        current, _ = destinations.get()
+        destination = current.get(decided(job)["destination"]) if job else None
+        if destination is None or not destination.get("new_folders") or body["user"]["id"] not in approvers:
+            ack()
+            return
+        edits, errors = submitted_folder(view, destination)
+        if errors:
+            ack(response_action="errors", errors=errors)
+            return
+        ack()
+        change(job["id"], lambda j: j["edits"].update(edits))
 
     @app.action("patient")
     def on_patient(ack, body, action, client):

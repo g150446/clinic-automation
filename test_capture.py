@@ -10,11 +10,12 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uuid
 
-from capture_destinations import ConfigError, Destinations, parse, render, template_values
+from capture_destinations import (ConfigError, Destinations, add_category, folder_choice, parse, render,
+                                  template_values)
 from capture_handlers import NeedsReview, Retry, movacal, reference
 from capture_relocate import plan
 from capture_server import accept, make_handler, peer_allowed, Rejected, TailscaleAuthorizer, watch
-from capture_slack import blocks, register, submitted_edits
+from capture_slack import NEW_FOLDER, blocks, register, submitted_edits
 from capture_store import Store
 from capture_triage import normalized, rank_patients, rotated
 from capture_worker import Worker
@@ -35,7 +36,8 @@ def config(root):
          "categories": {"未払い": "未払い", "支払い済み": "支払い済みFree未処理"},
          "path": "{folder}", "filename": "{date}_{vendor}_{amount}"},
         {"id": "docs", "label": "書類", "handler": "archive", "root": str(root / "書類"),
-         "categories": {"契約": "取引先関連"}, "path": "{folder}/{year}", "filename": "{date}_{title}"},
+         "categories": {"契約": "取引先関連"}, "path": "{folder}/{year}", "filename": "{date}_{title}",
+         "new_folders": True},
     ]}
 
 
@@ -87,6 +89,27 @@ class DestinationTests(Fixture):
         path = render(destination, values, ".jpg")
         self.assertEqual(path.parent, self.root / "書類" / "取引先関連" / "2026")
         self.assertNotIn("/", path.name)
+
+    def test_folder_choice_reuses_existing_and_cleans(self):
+        destination = parse(config(self.root))["docs"]
+        self.assertEqual(folder_choice(destination, "取引先関連"), ("契約", False))
+        self.assertEqual(folder_choice(destination, "契約"), ("契約", False))
+        self.assertEqual(folder_choice(destination, " 保険/../会社 "), ("保険-..-会社", True))
+        self.assertIsNone(folder_choice(destination, " / "))
+        self.assertIsNone(folder_choice(destination, ""))
+
+    def test_add_category_once_and_only_for_archive(self):
+        path = self.root / "dest.json"
+        self.assertTrue(add_category(path, "docs", "保険会社"))
+        self.assertFalse(add_category(path, "docs", "保険会社"))
+        self.assertTrue(add_category(path, "karte", "紹介状"))  # list form
+        loaded = parse(json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual(loaded["docs"]["categories"]["保険会社"], "保険会社")
+        self.assertIn("紹介状", loaded["karte"]["categories"])
+        bad = config(self.root)
+        bad["destinations"][1]["new_folders"] = True
+        with self.assertRaises(ConfigError):
+            parse(bad)
 
     def test_broken_file_keeps_previous_configuration(self):
         first, error = self.destinations.get()
@@ -185,6 +208,16 @@ class TriageTests(Fixture):
         self.assertEqual(result["document_date"], "2026-12-15")
         self.assertEqual(result["amount"], "3300")
 
+    def test_normalized_new_folder_only_where_allowed(self):
+        destinations, _ = self.destinations.get()
+        taken = "2026-12-15T10:30:00+09:00"
+        result = normalized(proposal(category="?", new_folder="保険会社"), destinations, taken)
+        self.assertEqual((result["category"], result["new_folder"], result["confidence"]), ("保険会社", "保険会社", "high"))
+        result = normalized(proposal(new_folder="取引先関連"), destinations, taken)
+        self.assertEqual((result["category"], result["new_folder"]), ("契約", ""))
+        result = normalized(proposal(destination="accounting", category="未払い", new_folder="雑"), destinations, taken)
+        self.assertEqual((result["category"], result["new_folder"]), ("未払い", ""))
+
     def test_normalized_rotations_match_photo_count(self):
         destinations, _ = self.destinations.get()
         taken = "2026-12-15T10:30:00+09:00"
@@ -245,6 +278,17 @@ class WorkerTests(Fixture):
         self.store.update(capture_id, lambda j: j.update(status="approved"))
         worker.step()
         self.assertEqual(len(list(saved[0].parent.iterdir())), 2)  # Re-running copies nothing new.
+
+    def test_new_folder_is_created_and_remembered(self):
+        capture_id = self.receive()
+        self.store.update(capture_id, lambda j: j.update(status="approved", proposal=proposal(
+            category="保険会社", new_folder="保険会社")))
+        self.worker().step()
+        job = self.store.read(capture_id)
+        self.assertEqual(job["status"], "done")
+        self.assertIn("次回から選択肢", job["result"])
+        self.assertTrue((self.root / "書類" / "保険会社" / "2026" / "2026-12-10_保守契約.jpg").is_file())
+        self.assertIn("保険会社", self.destinations.get()[0]["docs"]["categories"])
 
     @unittest.skipIf(pymupdf is None, "PyMuPDF is required for image conversion")
     def test_saves_turned_upright(self):
@@ -389,6 +433,35 @@ class SlackTests(Fixture):
         self.press("destination", selected_option={"value": "accounting"})
         edits = self.store.read(self.capture_id)["edits"]
         self.assertEqual((edits["destination"], edits["category"]), ("accounting", "未払い"))
+
+    def test_new_folder_from_slack(self):
+        options = lambda: [o["value"] for b in blocks(self.store.read(self.capture_id), self.destinations.get()[0])[0]
+                           if b["type"] == "actions" for e in b["elements"] if e["action_id"] == "category"
+                           for o in e["options"]]
+        self.assertNotIn(NEW_FOLDER, options())  # karte has no folders
+        self.press("destination", selected_option={"value": "docs"})
+        self.assertEqual(options()[-1], NEW_FOLDER)
+        client = Mock()
+        body = {"user": {"id": "UAPPROVER"}, "channel": {"id": "C1"}, "trigger_id": "t",
+                "message": {"blocks": blocks(self.store.read(self.capture_id), self.destinations.get()[0])[0]}}
+        self.app.handlers["category"](ack=Mock(), body=body, action={"selected_option": {"value": NEW_FOLDER}},
+                                      client=client)
+        view = client.views_open.call_args.kwargs["view"]
+        self.assertEqual(view["callback_id"], "new_folder")
+        view["state"] = {"values": {"folder": {"value": {"type": "plain_text_input", "value": ""}}}}
+        ack = Mock()
+        self.app.handlers["new_folder"](ack=ack, body={"user": {"id": "UAPPROVER"}}, view=view)
+        self.assertIn("folder", ack.call_args.kwargs["errors"])
+        view["state"]["values"]["folder"]["value"]["value"] = "保険会社"
+        self.app.handlers["new_folder"](ack=Mock(), body={"user": {"id": "UAPPROVER"}}, view=view)
+        edits = self.store.read(self.capture_id)["edits"]
+        self.assertEqual((edits["category"], edits["new_folder"]), ("保険会社", "保険会社"))
+        shown = json.dumps(blocks(self.store.read(self.capture_id), self.destinations.get()[0])[0], ensure_ascii=False)
+        self.assertIn("新規フォルダを作成", shown)
+        self.assertIn("保険会社/2026", shown)
+        self.press("category", selected_option={"value": "契約"})
+        edits = self.store.read(self.capture_id)["edits"]
+        self.assertEqual((edits["category"], edits["new_folder"]), ("契約", ""))
 
     def test_edit_modal_validation(self):
         job = self.store.read(self.capture_id)

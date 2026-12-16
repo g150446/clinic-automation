@@ -5,8 +5,10 @@ without restarting anything. A broken file keeps the last valid configuration in
 """
 
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from string import Formatter
 import unicodedata
 
@@ -45,11 +47,15 @@ def parse(data):
                 or not all(isinstance(k, str) and k.strip() and isinstance(v, str)
                            for k, v in categories.items())):
             raise ConfigError(f"{ident}: categories を確認してください。")
+        new_folders = raw.get("new_folders", False)
+        if not isinstance(new_folders, bool) or (new_folders and handler != "archive"):
+            raise ConfigError(f"{ident}: new_folders は handler が archive の送り先だけで true にできます。")
         destination = {
             "id": ident, "handler": handler,
             "label": str(raw.get("label") or ident),
             "description": str(raw.get("description") or ""),
             "categories": categories,
+            "new_folders": new_folders,
         }
         if handler != "movacal":
             root = raw.get("root")
@@ -134,3 +140,41 @@ def unique(path):
         candidate = path.with_name(f"{path.stem}_{number}{path.suffix}")
         number += 1
     return candidate
+
+
+def folder_choice(destination, name):
+    """(category, is_new) for a folder name typed by a person or read from a comment; None if unusable.
+
+    A name that matches an existing category or its folder reuses that category."""
+    text = clean(name or "", 40)
+    if not text or text in {".", ".."}:
+        return None
+    for category, folder in destination["categories"].items():
+        if text in {clean(category, 40), clean(folder, 40)}:
+            return category, False
+    return text, True
+
+
+def add_category(path, ident, name):
+    """Add name (as its own folder) to a destination's categories in the JSON file. True if added."""
+    path = Path(path).expanduser()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for raw in data.get("destinations", []):
+        if raw.get("id") != ident:
+            continue
+        categories = raw.get("categories", [])
+        if name in categories:
+            return False
+        if isinstance(categories, list):
+            categories.append(name)
+        else:
+            categories[name] = name
+        raw["categories"] = categories
+        parse(data)  # never write a file that would not load
+        handle, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        os.replace(temp, path)
+        return True
+    raise ConfigError(f"送り先 {ident} が {path.name} にありません。")

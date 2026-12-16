@@ -30,6 +30,7 @@
       "id": "clinic-docs",
       "label": "クリニックの書類",
       "handler": "archive",
+      "new_folders": true,
       "description": "患者の診療や会計以外で、保存しておきたいクリニックの書類。保健所への届出・許可、証明書、テナント、取引先との契約、スタッフ、通信、金融機関、名刺、広告、電子カルテ・レセプト関連など。",
       "root": "~/Documents/clinic",
       "categories": {

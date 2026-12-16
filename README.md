@@ -177,6 +177,8 @@ Slack の投稿では、送り先・区分・患者の選択、「修正」（�
 
 `capture_destinations.json`（`capture_destinations.example.json` をコピー）で、送り先・区分・LLM 向けの説明・保存先（`root`）・フォルダー（`path`）・ファイル名（`filename`）を変えられます。テンプレートに使える値は `{date} {year} {month} {category} {folder} {title} {vendor} {amount}` です。ファイルは処理のたびに読み直すので、再起動は要りません。書き間違えたときは前の設定のまま動き、Slack に知らせます。
 
+**新規フォルダー**：`"new_folders": true` の送り先（`handler: archive` のみ）では、新しいフォルダーを作って保存できます。スマホのコメントに「〇〇というフォルダを作って保存」のように書くか、Slack の区分の選択で「＋ 新規フォルダ作成…」を選んで名前を入れます。フォルダーは `root` の直下に作ります。承認して保存すると、その名前が `capture_destinations.json` の区分に追加され、次回から選択肢に出ます。既存の区分と同じ名前なら、その区分を使います。
+
 保存したファイルは `capture/ledger.jsonl` に記録しています。フォルダーの構成を変えたあと、すでに保存したファイルも新しい構成に移すには次を実行します。
 
 ```sh

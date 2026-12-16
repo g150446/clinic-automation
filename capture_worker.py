@@ -1,11 +1,13 @@
 """Background loop: triage received captures, post proposals, run approved ones."""
 
 from datetime import datetime, timedelta
+from pathlib import Path
 import shutil
 import threading
 import time
 import traceback
 
+from capture_destinations import add_category
 from capture_handlers import NeedsReview, Retry, handler_for
 from capture_llm import LLMUnavailable
 from capture_store import now
@@ -41,7 +43,19 @@ class Worker:
         self.last_purge = 0
 
     def services(self):
-        return {"browser": self.browser, "directory": self.directory}
+        return {"browser": self.browser, "directory": self.directory, "add_category": self.add_category}
+
+    def add_category(self, ident, name):
+        """Remember a folder made from Slack or a comment; a failure here never undoes the save."""
+        path = getattr(self.destinations, "path", None)
+        if path is None:
+            return False
+        try:
+            return add_category(path, ident, name)
+        except (OSError, ValueError) as exc:
+            self.log(f"フォルダ「{name}」を設定に追加できませんでした（{type(exc).__name__}）")
+            self.notifier.alert(f":warning: フォルダ「{name}」を {Path(path).name} に追加できませんでした。手で追加してください。")
+            return False
 
     def config(self):
         destinations, error = self.destinations.get()

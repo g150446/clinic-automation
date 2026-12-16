@@ -64,8 +64,14 @@ def save_photos(store, job, destination, decision):
 
 
 def archive(store, job, destination, services):
-    paths = save_photos(store, job, destination, decided(job))
-    return "保存しました:\n" + "\n".join(f"`{path}`" for path in paths)
+    decision = decided(job)
+    paths = save_photos(store, job, destination, decision)
+    message = "保存しました:\n" + "\n".join(f"`{path}`" for path in paths)
+    folder = decision.get("new_folder")
+    if folder and destination.get("new_folders") and services.get("add_category"):
+        if services["add_category"](destination["id"], folder):
+            message += f"\n新しいフォルダ「{folder}」を作成し、次回から選択肢に追加しました。"
+    return message
 
 
 def reference(capture_id):
