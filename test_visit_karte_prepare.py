@@ -60,6 +60,18 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual((target.next_month, target.next_date), (["2027-01-14", "2027-01-28"], "2027-01-14"))
         self.assertEqual(target.notes, [])
 
+    def test_next_time_is_the_earliest_start_on_the_next_date(self):
+        [target] = regular_visits([appointment()], "me", DAY)
+        assign_next_dates([target], [appointment(), appointment(date="2027-01-14", startTime="14:30"),
+                                     appointment(date="2027-01-14", startTime="09:30"),
+                                     appointment(patientId="p2", date="2027-01-14", startTime="08:00")], DAY)
+        self.assertEqual((target.next_date, target.next_time), ("2027-01-14", "09:30"))
+
+    def test_next_time_is_empty_when_caravan_has_none(self):
+        [target] = regular_visits([appointment()], "me", DAY)
+        assign_next_dates([target], [appointment(), appointment(date="2027-01-14", startTime="")], DAY)
+        self.assertEqual((target.next_date, target.next_time), ("2027-01-14", ""))
+
     def test_leaves_next_date_empty_when_another_visit_is_left_this_month(self):
         [target] = regular_visits([appointment()], "me", DAY)
         assign_next_dates([target], [appointment(date="2026-12-24"), appointment(date="2027-01-14")], DAY)
@@ -90,7 +102,7 @@ class FindingsTest(unittest.TestCase):
 class PrepareTest(unittest.TestCase):
     def setUp(self):
         [self.target] = regular_visits([appointment()], "me", DAY)
-        self.target.next_date = "2027-01-14"
+        self.target.next_date, self.target.next_time = "2027-01-14", "10:30"
         self.source = {"status": "ok", "today_regular": False,
                        "previous": {"date": "2026-11-19", "kind": "定期訪問", "findings": FINDINGS}}
 
@@ -106,7 +118,8 @@ class PrepareTest(unittest.TestCase):
         message, _ = prepare_one(browser, self.target, DAY, apply=True)
         self.assertTrue(message.endswith("「準備」で保存しました"))
         action, data = browser.calls[-1]
-        self.assertEqual((action, data["date"], data["next_date"]), ("regular_create", "2026-12-17", "2027-01-14"))
+        self.assertEqual((action, data["date"], data["next_date"], data["next_time"]),
+                         ("regular_create", "2026-12-17", "2027-01-14", "10:30"))
         self.assertEqual(data["save_as"], "prepared")
         self.assertTrue(data["body"].startswith("【予定・事務】"))
 

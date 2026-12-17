@@ -23,6 +23,7 @@
 """
 
 import argparse
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import sys
@@ -47,6 +48,7 @@ class Target:
     next_month: list = field(default_factory=list)
     this_month: list = field(default_factory=list)
     next_date: str | None = None
+    next_time: str = ""
     notes: list = field(default_factory=list)
 
     def label(self):
@@ -83,8 +85,23 @@ def assign_next_dates(targets, appointments, day):
                                 "次回予定日は空けておきます")
         elif target.next_month:
             target.next_date = target.next_month[0]
+            target.next_time = next_start(appointments, target.patient_id, target.next_date)
         else:
             target.notes.append(f"{first_next:%-m}月の予定がありません。次回予定日は空けておきます")
+
+
+def next_start(appointments, patient_id, day):
+    """その日の予定のいちばん早い開始時刻（HH:MM）。時刻のない予定だけなら空。"""
+    times = sorted(item.get("startTime") or "" for item in appointments
+                   if item.get("patientId") == patient_id and item.get("date") == day)
+    times = [value[:5] for value in times if re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", value)]
+    return times[0] if times else ""
+
+
+def when(target):
+    if not target.next_date:
+        return "（空欄）"
+    return f"{short(target.next_date)} {target.next_time}".rstrip()
 
 
 def short(iso):
@@ -153,7 +170,8 @@ def prepare_one(browser, target, day, apply):
         return summary + "：作成予定", body
 
     result = browser.run("regular_create", patient=patient, date=day.isoformat(),
-                         next_date=target.next_date or "", body=body,
+                         next_date=target.next_date or "", next_time=target.next_time if target.next_date else "",
+                         body=body,
                          save_as="prepared")["status"]
     if result == "verified":
         return summary + "：作成し「準備」で保存しました", None
@@ -196,7 +214,7 @@ def main():
     for target in targets:
         upcoming = "、".join(map(short, target.next_month)) or "なし"
         print(f"- {target.label()}  翌月の予定: {upcoming}  次回予定日: "
-              f"{short(target.next_date) if target.next_date else '（空欄）'}")
+              f"{when(target)}")
         for note in target.notes:
             print(f"    要確認: {note}")
     if args.caravan_only:
