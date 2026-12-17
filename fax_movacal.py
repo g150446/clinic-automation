@@ -96,6 +96,30 @@ def resolve_patient(identity, candidates):
     return matches[0]
 
 
+def patient_by_number(candidates, number):
+    """The one MobaCal candidate whose 患者番号 is `number` (Caravan's patient number), or None."""
+    if not re.fullmatch(r"[0-9]{6}", number or ""):
+        return None
+    matches = [candidate for candidate in candidates if candidate.get("patient_number") == number]
+    if len(matches) != 1 or not re.fullmatch(r"[0-9]+", matches[0].get("id", "")):
+        return None
+    return matches[0]
+
+
+def find_caravan_patient(browser, name, number):
+    """MobaCal patient for a Caravan patient: by patient number, or by exact name when Caravan has none.
+
+    Returns (search status, patient or None). The number is Caravan's `number`, which is
+    MobaCal's 患者番号; the name may be written differently (e.g. 徳/德), so it is not compared.
+    """
+    search = browser.run("search", name=number or name)
+    if search["status"] != "ok":
+        return search["status"], None
+    if number:
+        return "ok", patient_by_number(search["candidates"], number)
+    return "ok", resolve_patient({"name": name, "birth_date": "", "patient_number": ""}, search["candidates"])
+
+
 class EhrBrowser:
     # Creating a 準備 regular-visit chart saves twice and waits for each save.
     TIMEOUTS = {"regular_create": 420}

@@ -6,7 +6,8 @@
 2. 同じ caravan の呼び出しで翌月末までの予定を取り、患者ごとに翌月の予定日を調べる。
    翌月の最初の予定日を次回予定日にする。ただし今月中（明日以降）にも予定があれば、
    翌月の日付は次回ではないので次回予定日は空けて「要確認」にする。
-3. モバカルで患者を氏名で探し（完全一致が1人のときだけ）、前回のカルテ（今日より前の
+3. モバカルで患者を caravan の患者番号（モバカルの患者番号と同じ）で探し（患者番号のない人だけ
+   氏名の完全一致が1人のときに使う）、前回のカルテ（今日より前の
    定期訪問・往診・初診のうち最新）の所見から、注意事項（★、【予定・事務】【医学的な注意事項】）と
    プロブレムリスト（【プロブレム別のこれまでの経過】）を抜き出す。
 4. 本日の定期訪問カルテを新規作成し、次回予定日の欄と所見（注意事項＋プロブレムリスト）を入れ、
@@ -29,7 +30,8 @@ from datetime import date, datetime, timedelta
 import sys
 
 from caravan_client import Caravan, CaravanError
-from fax_movacal import BrowserUnavailable, resolve_patient
+from fax_documents import name_key
+from fax_movacal import BrowserUnavailable, find_caravan_patient
 from fax_watcher import BASE_DIR, JST, load_env, required_env
 from visit_karte_check import LOGIN_EXPIRED, movacal_browser
 
@@ -45,6 +47,7 @@ class Target:
     name: str
     start: str
     mark: str
+    number: str = ""
     next_month: list = field(default_factory=list)
     this_month: list = field(default_factory=list)
     next_date: str | None = None
@@ -61,7 +64,7 @@ def month_start(day, months_ahead):
     return date(day.year + month // 12, month % 12 + 1, 1)
 
 
-def regular_visits(appointments, staff_id, day):
+def regular_visits(appointments, staff_id, day, numbers=None):
     """今日の、担当が staff_id で患者のいる、往診でない予定を開始時刻順に返す（同じ患者は1件）。"""
     targets = {}
     for item in sorted(appointments, key=lambda item: item.get("startTime", "")):
@@ -69,7 +72,8 @@ def regular_visits(appointments, staff_id, day):
                 or item.get("mark") == HOUSE_CALL or (item.get("staffIds") or [None])[0] != staff_id):
             continue
         targets.setdefault(item["patientId"], Target(item["patientId"], item["patientName"],
-                                                     item.get("startTime", ""), item.get("mark") or ""))
+                                                     item.get("startTime", ""), item.get("mark") or "",
+                                                     (numbers or {}).get(item["patientId"], "")))
     return list(targets.values())
 
 
@@ -110,10 +114,11 @@ def short(iso):
 
 
 def fetch_appointments(day):
-    """今日から翌月末までの予定（最大62日以内に収まる）。"""
+    """今日から翌月末までの予定（最大62日以内に収まる）と、患者IDから患者番号への対応。"""
     with Caravan.from_env() as caravan:
         data = caravan.list_appointments(day.isoformat(), month_start(day, 2).isoformat())
-    return data["data"]["appointments"]
+        numbers = caravan.patient_numbers()
+    return data["data"]["appointments"], numbers
 
 
 def section(lines, start, end):
@@ -139,15 +144,16 @@ def build_body(cautions, problems):
 
 def prepare_one(browser, target, day, apply):
     """1人分。結果を表す1行（と、確認時は作る所見）を返す。"""
-    search = browser.run("search", name=target.name)
-    if search["status"] == "login_required":
+    status, patient = find_caravan_patient(browser, target.name, target.number)
+    if status == "login_required":
         return LOGIN_EXPIRED, None
-    if search["status"] != "ok":
+    if status != "ok":
         return "モバカルで患者を検索できませんでした", None
-    patient = resolve_patient({"name": target.name, "birth_date": "", "patient_number": ""},
-                              search["candidates"])
+    if patient is None and target.number:
+        return f"モバカルに患者番号 {target.number} の患者が見つかりません（作成しません）", None
     if patient is None:
-        return "モバカルで患者を1人に絞れません（同姓同名、または caravan と氏名が違う）", None
+        return ("caravan に患者番号がなく、氏名でもモバカルの患者を1人に絞れません"
+                "（同姓同名、または caravan と氏名が違う）"), None
 
     source = browser.run("regular_source", patient=patient, date=day.isoformat())
     if source["status"] == "login_required":
@@ -163,6 +169,10 @@ def prepare_one(browser, target, day, apply):
     cautions, problems = split_findings(previous.get("findings", ""))
     missing = [label for label, text in (("注意事項", cautions), ("プロブレムリスト", problems)) if not text]
     summary = f"前回 {previous.get('date', '?')} {previous.get('kind', '')}"
+    if not target.number:
+        summary = "（caravan に患者番号がないため氏名で照合）" + summary
+    elif name_key(patient["name"]) != name_key(target.name):
+        summary = "（モバカルと氏名の表記が違います。患者番号で照合）" + summary
     if missing:
         summary += f"（前回の所見に{'・'.join(missing)}がありません）"
     body = build_body(cautions, problems)
@@ -201,10 +211,10 @@ def main():
     staff_id = required_env("CARAVAN_STAFF_ID")
     day = args.date or datetime.now(JST).date()
     try:
-        appointments = fetch_appointments(day)
+        appointments, numbers = fetch_appointments(day)
     except CaravanError as exc:
         raise SystemExit(f"caravan から予定を取得できませんでした: {exc}")
-    targets = regular_visits(appointments, staff_id, day)
+    targets = regular_visits(appointments, staff_id, day, numbers)
     if not targets:
         print(f"{day} の定期訪問はありません。")
         return 0

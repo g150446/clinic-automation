@@ -17,7 +17,7 @@ from capture_relocate import plan
 from capture_server import accept, make_handler, peer_allowed, Rejected, TailscaleAuthorizer, watch
 from capture_slack import NEW_FOLDER, blocks, register, submitted_edits
 from capture_store import Store
-from capture_triage import normalized, rank_patients, rotated
+from capture_triage import PatientDirectory, normalized, rank_patients, rotated
 from capture_worker import Worker
 
 try:
@@ -249,6 +249,26 @@ class TriageTests(Fixture):
         self.assertTrue(ranked[0]["visit"])
         self.assertEqual([c["name"] for c in rank_patients("", "2026-12-15", patients, visits)],
                          ["山田 花子"])
+
+    def test_directory_confirms_caravan_patients_by_number(self):
+        class Caravan:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def list_patients(self):
+                return {"data": {"patients": [{"id": "u1", "name": "架空 花子", "kana": "カクウ ハナコ",
+                                               "number": "123456"}]}}
+
+            def list_appointments(self, start, end):
+                return {"data": {"appointments": []}}
+
+        browser = Mock(run=Mock(return_value={"status": "ok", "candidates": [PATIENT]}))
+        [candidate] = PatientDirectory(Caravan, browser).candidates("架空", "2026-12-15")
+        self.assertEqual((candidate["number"], candidate["movacal"]), ("123456", PATIENT))
+        browser.run.assert_called_once_with("search", name="123456")
 
 
 class WorkerTests(Fixture):

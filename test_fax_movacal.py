@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fax_documents import LAYOUT, OWNERSHIP, TRANSCRIPT, extract_records, verified_layout
-from fax_movacal import BrowserUnavailable, EhrBrowser, MovacalQueue, read_json, resolve_patient, write_json
+from fax_movacal import (BrowserUnavailable, EhrBrowser, MovacalQueue, patient_by_number, read_json, resolve_patient,
+                         write_json)
 from fax_watcher import process_fax
 
 try:
@@ -37,6 +38,15 @@ class MatchingTests(unittest.TestCase):
         with_birth = dict(IDENTITY, birth_date=PATIENT["birth_date"])
         self.assertEqual(resolve_patient(with_birth, [PATIENT, OTHER]), PATIENT)
         self.assertIsNone(resolve_patient(with_birth, [PATIENT, dict(OTHER, birth_date="")]))
+
+
+class PatientNumberTests(unittest.TestCase):
+    def test_matches_only_the_exact_patient_number(self):
+        other = {"id": "23", "name": "架空 次郎", "birth_date": "", "patient_number": "1234567"}
+        self.assertEqual(patient_by_number([other, PATIENT], "123456"), PATIENT)
+        self.assertIsNone(patient_by_number([PATIENT, dict(PATIENT, id="24")], "123456"))
+        self.assertIsNone(patient_by_number([PATIENT], "12345"))
+        self.assertIsNone(patient_by_number([dict(PATIENT, id="x")], "123456"))
 
 
 class BrowserTransportTests(unittest.TestCase):

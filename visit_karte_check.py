@@ -21,7 +21,7 @@ import sys
 import time
 
 from caravan_client import Caravan, CaravanError
-from fax_movacal import BrowserUnavailable, EhrBrowser, resolve_patient
+from fax_movacal import BrowserUnavailable, EhrBrowser, find_caravan_patient
 from fax_watcher import BASE_DIR, JST, load_env, log, required_env, slack_post
 
 CHECK_DELAY = timedelta(minutes=30)
@@ -37,6 +37,7 @@ class Visit:
     start: datetime
     end_time: str
     facility: str
+    number: str = ""
 
     @property
     def check_at(self):
@@ -47,7 +48,7 @@ class Visit:
         return f"{self.start:%H:%M}–{self.end_time} {self.name}さん{where}"
 
 
-def todays_visits(appointments, staff_id, day):
+def todays_visits(appointments, staff_id, day, numbers=None):
     """担当（staffIds の先頭）が staff_id の、患者のいる当日の予定を確認時刻順に返す。"""
     visits = []
     for item in appointments:
@@ -57,7 +58,7 @@ def todays_visits(appointments, staff_id, day):
         hour, minute = map(int, item["startTime"].split(":")[:2])
         start = datetime(day.year, day.month, day.day, hour, minute, tzinfo=JST)
         visits.append(Visit(item["patientName"], start, item.get("endTime", ""),
-                            item.get("facilityName") or ""))
+                            item.get("facilityName") or "", (numbers or {}).get(item["patientId"], "")))
     return sorted(visits, key=lambda visit: visit.check_at)
 
 
@@ -66,15 +67,16 @@ LOGIN_EXPIRED = "モバカルのログインが切れています（`ehr-browser
 
 def check_visit(browser, visit):
     """問題がなければ None、あれば Slack に書く理由（複数なら改行区切り）を返す。"""
-    search = browser.run("search", name=visit.name)
-    if search["status"] == "login_required":
+    status, patient = find_caravan_patient(browser, visit.name, visit.number)
+    if status == "login_required":
         return LOGIN_EXPIRED
-    if search["status"] != "ok":
+    if status != "ok":
         return "モバカルで患者を検索できませんでした"
-    identity = {"name": visit.name, "birth_date": "", "patient_number": ""}
-    patient = resolve_patient(identity, search["candidates"])
+    if patient is None and visit.number:
+        return f"モバカルに患者番号 {visit.number} の患者が見つかりません"
     if patient is None:
-        return "モバカルで患者を1人に絞れません（同姓同名、または caravan と氏名が違う）"
+        return ("caravan に患者番号がなく、氏名でもモバカルの患者を1人に絞れません"
+                "（同姓同名、または caravan と氏名が違う）")
     result = browser.run("visit", patient=patient, date=visit.start.date().isoformat())
     status = result["status"]
     if status == "login_required":
@@ -121,9 +123,11 @@ def check_with_retry(browser, visit, sleep=time.sleep):
 
 
 def fetch_appointments(day):
+    """当日の予定と、患者IDから患者番号（モバカルの患者番号と同じ）への対応。"""
     with Caravan.from_env() as caravan:
         data = caravan.list_appointments(day.isoformat(), (day + timedelta(days=1)).isoformat())
-    return data["data"]["appointments"]
+        numbers = caravan.patient_numbers()
+    return data["data"]["appointments"], numbers
 
 
 def fetch_with_retry(fetch, sleep=time.sleep):
@@ -188,7 +192,7 @@ def main():
     today = datetime.now(JST).date()
     if args.dry_run:
         try:
-            appointments = fetch_appointments(today)
+            appointments, numbers = fetch_appointments(today)
         except CaravanError as exc:
             raise SystemExit(f"caravan から予定を取得できませんでした: {exc}")
     else:
@@ -200,12 +204,12 @@ def main():
             slack_post(token, channel, text)
 
         try:
-            appointments = fetch_with_retry(lambda: fetch_appointments(today))
+            appointments, numbers = fetch_with_retry(lambda: fetch_appointments(today))
         except CaravanError:
             try_notify(notify, "*訪問カルテ確認* caravan から今日の予定を取得できなかったため、"
                                "今日の確認は行いません。`python3 visit_karte_check.py` で起動し直してください")
             return 1
-    visits = todays_visits(appointments, staff_id, today)
+    visits = todays_visits(appointments, staff_id, today, numbers)
     if not visits:
         log("今日の担当の訪問予定はありません。")
         return 0

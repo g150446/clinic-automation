@@ -178,7 +178,7 @@ class StartupTests(unittest.TestCase):
 
     def test_expired_login_is_notified_at_start_and_checks_continue(self):
         today = datetime.now(JST).date().isoformat()
-        code, _, posts = self.start(["--now"], return_value=[appointment(date=today)])
+        code, _, posts = self.start(["--now"], return_value=([appointment(date=today)], {}))
         self.assertEqual((code, len(posts)), (0, 2))
         self.assertIn("ログインが切れています", posts[0])
         self.assertIn("架空 花子", posts[1])
@@ -189,6 +189,18 @@ class StartupTests(unittest.TestCase):
         broken.run.side_effect = BrowserUnavailable("x")
         self.assertIsNone(session_problem(ready))
         self.assertIn("接続できません", session_problem(broken))
+
+
+class PatientNumberTests(unittest.TestCase):
+    def test_checks_the_patient_with_the_caravan_number(self):
+        browser = FakeBrowser(visit_result())
+        visit = Visit("架空 花子", datetime(2026, 12, 11, 10, 0, tzinfo=JST), "10:30", "", "123456")
+        self.assertIsNone(check_visit(browser, visit))
+        self.assertEqual(browser.calls[0], ("search", {"name": "123456"}))
+
+    def test_reports_a_number_missing_in_movacal(self):
+        visit = Visit("架空 花子", datetime(2026, 12, 11, 10, 0, tzinfo=JST), "10:30", "", "654321")
+        self.assertIn("患者番号 654321", check_visit(FakeBrowser(visit_result()), visit))
 
 
 if __name__ == "__main__":

@@ -145,7 +145,7 @@ python3 visit_karte_check.py             # 起動したまま、時刻になっ�
 - `.env` に `CARAVAN_MCP_DIR`、`CARAVAN_STAFF_ID`、モバカルの設定（`FAX_MOVACAL_CLINIC`、`EHR_BROWSER_PATH` など）、Slack の設定が必要です。通知は FAX とは別の #visit-check に送ります。#visit-check をプライベートで作り、`/invite @faxbot` で bot を招き、チャンネルのリンク末尾の `C…` を `VISIT_CHECK_SLACK_CHANNEL_ID` に設定します（未設定なら `SLACK_CHANNEL_ID` に送ります）。通知には患者名が載ります。
 - ehr-browser の `visit` 操作を使うため、ehr-browser を作り直す必要があります（FAX 監視と同じ専用セッションとログインを使います。FAX 監視が使用中のときは2分おきに3回まで試します）。
 - 予定は起動時に一度だけ取得します。失敗したら1分おきに5回まで試し、それでも取れなければ Slack に知らせて終了します。起動後に予定が変わったら、起動し直してください。起動が遅れて確認時刻を過ぎていた予定は、すぐに確認します。
-- 患者は caravan の氏名でモバカルを検索し、氏名が完全に一致する患者が1人だけのときに確認します。
+- 患者は caravan の患者番号（モバカルの患者番号と同じ）でモバカルを探し、その番号の患者が1人だけのときに確認します。caravan に患者番号がない人だけ氏名で検索し、氏名が完全に一致する患者が1人だけのときに確認します。
 - 予定がある日は起動時にモバカルのログインも確かめ、切れていれば Slack に知らせます。最初の確認までに `ehr-browser mobacal login` で再ログインしてください。
 
 ### launchd で毎朝8時に起動する（macOS）

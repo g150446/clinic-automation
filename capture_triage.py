@@ -10,7 +10,7 @@ import unicodedata
 
 from capture_destinations import folder_choice
 from fax_documents import name_key, object_schema
-from fax_movacal import resolve_patient
+from fax_movacal import patient_by_number, resolve_patient
 from fetch_lolipop_mail import save_file
 
 STRING = {"type": "string"}
@@ -170,8 +170,16 @@ def rank_patients(hint, day, patients, appointments, limit=MAX_CANDIDATES):
         score += 1 if patient.get("id") in visiting else 0
         scored.append((-score, patient.get("kana") or patient.get("name", ""), patient))
     scored.sort(key=lambda item: item[:2])
-    return [{"name": patient["name"], "kana": patient.get("kana", ""),
+    return [{"name": patient["name"], "kana": patient.get("kana", ""), "number": patient.get("number") or "",
              "visit": patient.get("id") in visiting} for _, _, patient in scored[:limit]]
+
+
+def unwrap(result, key):
+    """A Caravan tool's list, whether given as {"data": {key: [...]}}, {key: [...]} or [...]."""
+    if isinstance(result, dict):
+        result = result.get("data", result)
+        result = result.get(key, []) if isinstance(result, dict) else result
+    return result or []
 
 
 class PatientDirectory:
@@ -194,22 +202,24 @@ class PatientDirectory:
             listed = caravan.list_patients()
             appointments = caravan.list_appointments(start.isoformat(),
                                                      (start + timedelta(days=1)).isoformat())
-        patients = listed.get("patients", []) if isinstance(listed, dict) else listed
-        appointments = (appointments.get("appointments", [])
-                        if isinstance(appointments, dict) else appointments)
+        patients = unwrap(listed, "patients")
+        appointments = unwrap(appointments, "appointments")
         self.cached = (self.clock(), day, patients, appointments)
         return patients, appointments
 
-    def movacal(self, name, birth_date=""):
-        """MobaCal patient for an exact name, or None when it is unclear or unavailable."""
+    def movacal(self, name, birth_date="", number=""):
+        """MobaCal patient for a Caravan patient number (MobaCal's 患者番号), else for an exact
+        name; None when it is unclear or unavailable."""
         if self.browser is None:
             return None
         try:
-            search = self.browser.run("search", name=name)
+            search = self.browser.run("search", name=number or name)
         except ValueError:
             return None
         if search.get("status") != "ok":
             return None
+        if number:
+            return patient_by_number(search.get("candidates", []), number)
         identity = {"name": name, "birth_date": birth_date, "patient_number": ""}
         return resolve_patient(identity, search.get("candidates", []))
 
@@ -224,7 +234,7 @@ class PatientDirectory:
             # Not in Caravan (e.g. outpatient): offer the hint itself if MobaCal knows the exact name.
             ranked = [{"name": hint, "kana": "", "visit": False}]
         for candidate in ranked:
-            candidate["movacal"] = self.movacal(candidate["name"], birth_date)
+            candidate["movacal"] = self.movacal(candidate["name"], birth_date, candidate.get("number", ""))
         return [c for c in ranked if c["movacal"]] if fallback else ranked
 
 

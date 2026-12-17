@@ -134,6 +134,43 @@ class PrepareTest(unittest.TestCase):
         self.assertIn("二重に作らない", message)
 
 
+class PatientNumberTest(unittest.TestCase):
+    SOURCE = {"status": "ok", "today_regular": False,
+              "previous": {"date": "2026-11-19", "kind": "定期訪問", "findings": FINDINGS}}
+
+    def target(self, number):
+        [target] = regular_visits([appointment()], "me", DAY, {"p1": number} if number else None)
+        return target
+
+    def test_searches_by_caravan_patient_number(self):
+        browser = FakeBrowser(self.SOURCE)
+        message, _ = prepare_one(browser, self.target("123456"), DAY, apply=True)
+        self.assertEqual(browser.calls[0], ("search", {"name": "123456"}))
+        self.assertEqual(browser.calls[-1][1]["patient"], PATIENT)
+        self.assertTrue(message.startswith("前回"))
+
+    def test_a_differently_written_name_is_noted_but_used(self):
+        browser = FakeBrowser(self.SOURCE)
+        browser.run = lambda action, _run=browser.run, **data: (
+            {"status": "ok", "candidates": [dict(PATIENT, name="架空 花孑")]} if action == "search"
+            else _run(action, **data))
+        message, _ = prepare_one(browser, self.target("123456"), DAY, apply=True)
+        self.assertIn("氏名の表記が違います", message)
+        self.assertTrue(message.endswith("「準備」で保存しました"))
+
+    def test_an_unknown_number_is_not_matched_by_name(self):
+        browser = FakeBrowser(self.SOURCE)
+        message, _ = prepare_one(browser, self.target("654321"), DAY, apply=True)
+        self.assertIn("患者番号 654321 の患者が見つかりません", message)
+        self.assertNotIn("regular_create", [action for action, _ in browser.calls])
+
+    def test_falls_back_to_the_name_without_a_number(self):
+        browser = FakeBrowser(self.SOURCE)
+        message, _ = prepare_one(browser, self.target(""), DAY, apply=True)
+        self.assertEqual(browser.calls[0], ("search", {"name": "架空 花子"}))
+        self.assertIn("氏名で照合", message)
+
+
 class ResultTest(unittest.TestCase):
     def test_hold_left_without_prepare_is_reported(self):
         [target] = regular_visits([appointment()], "me", DAY)

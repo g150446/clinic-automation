@@ -162,6 +162,11 @@ class Caravan:
         """有効な患者と指定月（YYYY-MM、省略時は来月）の予定。"""
         return self.call("list_patients", month=month)
 
+    def patient_numbers(self):
+        """患者ID（UUID）から患者番号への対応。患者番号はモバカルの患者番号と同じ。"""
+        patients = self.list_patients()["data"]["patients"]
+        return {patient["id"]: patient.get("number") or "" for patient in patients}
+
     def list_staff(self):
         return self.call("list_staff")
 
