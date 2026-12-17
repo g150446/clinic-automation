@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""今日の定期訪問の患者ごとに、モバカルに本日の定期訪問カルテを用意する。
+
+1. caravan から今日の予定を取り、担当（staffIds の先頭）が CARAVAN_STAFF_ID で、患者のいる、
+   マークが「往」（往診）でない予定を定期訪問とする。
+2. 同じ caravan の呼び出しで翌月末までの予定を取り、患者ごとに翌月の予定日を調べる。
+   翌月の最初の予定日を次回予定日にする。ただし今月中（明日以降）にも予定があれば、
+   翌月の日付は次回ではないので次回予定日は空けて「要確認」にする。
+3. モバカルで患者を氏名で探し（完全一致が1人のときだけ）、前回のカルテ（今日より前の
+   定期訪問・往診・初診のうち最新）の所見から、注意事項（★、【予定・事務】【医学的な注意事項】）と
+   プロブレムリスト（【プロブレム別のこれまでの経過】）を抜き出す。
+4. 本日の定期訪問カルテを新規作成し、次回予定日の欄と所見（注意事項＋プロブレムリスト）を入れ、
+   前回から自動で入る処方（院外・院内）と行為（算定）をすべて削除してから「中断」（仮登録）で保存し、
+   続けてそのカルテの編集画面で「準 備」にする（「編集完了」にはしない。診察後に医師が書き足して完了にする）。
+   本日の定期訪問カルテ（準備・完了を問わない）がすでにある患者は作らない。
+
+既定は確認だけ（--apply を付けたときだけモバカルに書き込む）。caravan の予定は読むだけで変えない。
+
+使い方:
+  python3 visit_karte_prepare.py --caravan-only   # caravan だけ見て、対象者と次回予定日を表示
+  python3 visit_karte_prepare.py                  # モバカルも読んで、作るカルテの中身を表示（書き込まない）
+  python3 visit_karte_prepare.py --apply          # カルテを作成し「準備」で保存する
+"""
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+import sys
+
+from caravan_client import Caravan, CaravanError
+from fax_movacal import BrowserUnavailable, resolve_patient
+from fax_watcher import BASE_DIR, JST, load_env, required_env
+from visit_karte_check import LOGIN_EXPIRED, movacal_browser
+
+HOUSE_CALL = "往"
+CAUTIONS_START = ("【予定・事務】", "【医学的な注意事項】", "★")
+PROBLEMS_START = "【プロブレム別のこれまでの経過】"
+PROBLEMS_END = ("【本日の診察", "【本日の採血")
+
+
+@dataclass
+class Target:
+    patient_id: str
+    name: str
+    start: str
+    mark: str
+    next_month: list = field(default_factory=list)
+    this_month: list = field(default_factory=list)
+    next_date: str | None = None
+    notes: list = field(default_factory=list)
+
+    def label(self):
+        mark = f"【{self.mark}】" if self.mark else ""
+        return f"{self.start} {self.name}さん{mark}"
+
+
+def month_start(day, months_ahead):
+    month = day.month - 1 + months_ahead
+    return date(day.year + month // 12, month % 12 + 1, 1)
+
+
+def regular_visits(appointments, staff_id, day):
+    """今日の、担当が staff_id で患者のいる、往診でない予定を開始時刻順に返す（同じ患者は1件）。"""
+    targets = {}
+    for item in sorted(appointments, key=lambda item: item.get("startTime", "")):
+        if (item.get("date") != day.isoformat() or not item.get("patientId") or not item.get("patientName")
+                or item.get("mark") == HOUSE_CALL or (item.get("staffIds") or [None])[0] != staff_id):
+            continue
+        targets.setdefault(item["patientId"], Target(item["patientId"], item["patientName"],
+                                                     item.get("startTime", ""), item.get("mark") or ""))
+    return list(targets.values())
+
+
+def assign_next_dates(targets, appointments, day):
+    """翌月の予定日を入れ、次回予定日を決める。決められなければ notes に理由を書く。"""
+    first_next, after_next = month_start(day, 1), month_start(day, 2)
+    for target in targets:
+        dates = sorted({item["date"] for item in appointments if item.get("patientId") == target.patient_id})
+        target.this_month = [d for d in dates if day.isoformat() < d < first_next.isoformat()]
+        target.next_month = [d for d in dates if first_next.isoformat() <= d < after_next.isoformat()]
+        if target.this_month:
+            target.notes.append(f"今月中にも予定があります（{'、'.join(map(short, target.this_month))}）。"
+                                "次回予定日は空けておきます")
+        elif target.next_month:
+            target.next_date = target.next_month[0]
+        else:
+            target.notes.append(f"{first_next:%-m}月の予定がありません。次回予定日は空けておきます")
+
+
+def short(iso):
+    value = date.fromisoformat(iso)
+    return f"{value.month}/{value.day}({'月火水木金土日'[value.weekday()]})"
+
+
+def fetch_appointments(day):
+    """今日から翌月末までの予定（最大62日以内に収まる）。"""
+    with Caravan.from_env() as caravan:
+        data = caravan.list_appointments(day.isoformat(), month_start(day, 2).isoformat())
+    return data["data"]["appointments"]
+
+
+def section(lines, start, end):
+    """start に当たる最初の行から、end に当たる行の手前まで（前後の空行は除く）。"""
+    begin = next((i for i, line in enumerate(lines) if line.strip().startswith(start)), None)
+    if begin is None:
+        return ""
+    stop = next((i for i in range(begin + 1, len(lines)) if lines[i].strip().startswith(end)), len(lines))
+    return "\n".join(lines[begin:stop]).strip("\n")
+
+
+def split_findings(text):
+    """前回カルテの所見から（注意事項, プロブレムリスト）を返す。見つからなければ空文字。"""
+    lines = text.replace("\r\n", "\n").split("\n")
+    cautions = section(lines, CAUTIONS_START, (PROBLEMS_START, *PROBLEMS_END))
+    problems = section(lines, PROBLEMS_START, PROBLEMS_END)
+    return cautions, problems
+
+
+def build_body(cautions, problems):
+    return "\n\n".join(part for part in (cautions, problems) if part)
+
+
+def prepare_one(browser, target, day, apply):
+    """1人分。結果を表す1行（と、確認時は作る所見）を返す。"""
+    search = browser.run("search", name=target.name)
+    if search["status"] == "login_required":
+        return LOGIN_EXPIRED, None
+    if search["status"] != "ok":
+        return "モバカルで患者を検索できませんでした", None
+    patient = resolve_patient({"name": target.name, "birth_date": "", "patient_number": ""},
+                              search["candidates"])
+    if patient is None:
+        return "モバカルで患者を1人に絞れません（同姓同名、または caravan と氏名が違う）", None
+
+    source = browser.run("regular_source", patient=patient, date=day.isoformat())
+    if source["status"] == "login_required":
+        return LOGIN_EXPIRED, None
+    if source["status"] != "ok":
+        return f"前回のカルテを読めませんでした（{source['status']}）", None
+    if source.get("today_regular"):
+        return "本日の定期訪問カルテはすでにあります（作成しません）", None
+    previous = source.get("previous")
+    if not previous:
+        return "前回のカルテ（定期訪問・往診・初診）が見つかりません（作成しません）", None
+
+    cautions, problems = split_findings(previous.get("findings", ""))
+    missing = [label for label, text in (("注意事項", cautions), ("プロブレムリスト", problems)) if not text]
+    summary = f"前回 {previous.get('date', '?')} {previous.get('kind', '')}"
+    if missing:
+        summary += f"（前回の所見に{'・'.join(missing)}がありません）"
+    body = build_body(cautions, problems)
+    if not apply:
+        return summary + "：作成予定", body
+
+    result = browser.run("regular_create", patient=patient, date=day.isoformat(),
+                         next_date=target.next_date or "", body=body,
+                         save_as="prepared")["status"]
+    if result == "verified":
+        return summary + "：作成し「準備」で保存しました", None
+    if result == "exists":
+        return "本日の定期訪問カルテはすでにあります（作成しません）", None
+    if result == "login_required":
+        return LOGIN_EXPIRED, None
+    if result == "held_only":
+        return ("「中断」（仮登録）までは保存しましたが「準備」にできませんでした。"
+                "モバカルでそのカルテを開き「準 備」を押してください"), None
+    if result == "save_unverified":
+        return "保存したか確認できません。二重に作らないよう、モバカルで確認してください", None
+    return f"作成できませんでした（{result}）", None
+
+
+def main():
+    load_env(BASE_DIR / ".env")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--caravan-only", action="store_true", help="caravan だけ見て対象者と次回予定日を表示する")
+    mode.add_argument("--apply", action="store_true", help="モバカルにカルテを作成し「準備」で保存する")
+    parser.add_argument("--date", type=date.fromisoformat, help="対象日 YYYY-MM-DD（既定は今日。確認用）")
+    args = parser.parse_args()
+    if args.apply and args.date:
+        parser.error("--apply は今日の分にだけ使えます")
+
+    staff_id = required_env("CARAVAN_STAFF_ID")
+    day = args.date or datetime.now(JST).date()
+    try:
+        appointments = fetch_appointments(day)
+    except CaravanError as exc:
+        raise SystemExit(f"caravan から予定を取得できませんでした: {exc}")
+    targets = regular_visits(appointments, staff_id, day)
+    if not targets:
+        print(f"{day} の定期訪問はありません。")
+        return 0
+    assign_next_dates(targets, appointments, day)
+
+    print(f"{day} の定期訪問 {len(targets)}人")
+    for target in targets:
+        upcoming = "、".join(map(short, target.next_month)) or "なし"
+        print(f"- {target.label()}  翌月の予定: {upcoming}  次回予定日: "
+              f"{short(target.next_date) if target.next_date else '（空欄）'}")
+        for note in target.notes:
+            print(f"    要確認: {note}")
+    if args.caravan_only:
+        return 0
+
+    browser = movacal_browser()
+    failed = False
+    print()
+    for target in targets:
+        try:
+            message, body = prepare_one(browser, target, day, args.apply)
+        except BrowserUnavailable:
+            message, body = "モバカルに接続できませんでした（ehr-browser の状態を確認してください）", None
+        failed |= not message.endswith(("作成予定", "「準備」で保存しました", "すでにあります（作成しません）"))
+        print(f"{target.label()}: {message}")
+        if body is not None:
+            print("    --- 所見に入れる内容 ---")
+            print("\n".join("    " + line for line in body.split("\n")) if body else "    （空）")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

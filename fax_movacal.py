@@ -97,6 +97,9 @@ def resolve_patient(identity, candidates):
 
 
 class EhrBrowser:
+    # Creating a 準備 regular-visit chart saves twice and waits for each save.
+    TIMEOUTS = {"regular_create": 420}
+
     def __init__(self, binary, base, clinic):
         self.binary = binary
         self.base = base
@@ -117,7 +120,7 @@ class EhrBrowser:
             result = subprocess.run(
                 [binary, "mobacal", "fax", "--stdio"], input=json.dumps(payload, ensure_ascii=False),
                 text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=120, check=True, env=env,
+                timeout=self.TIMEOUTS.get(action, 120), check=True, env=env,
             )
             answer = json.loads(result.stdout)
             if isinstance(answer, dict) and isinstance(answer.get("status"), str):

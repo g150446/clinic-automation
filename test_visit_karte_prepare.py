@@ -1,0 +1,134 @@
+"""visit_karte_prepare のテスト。caravan・モバカルには接続しない（架空のデータだけ使う）。"""
+
+from datetime import date
+import unittest
+
+from visit_karte_prepare import assign_next_dates, month_start, prepare_one, regular_visits, split_findings
+
+DAY = date(2026, 12, 17)
+PATIENT = {"id": "22", "name": "架空 花子", "birth_date": "1940-03-11", "patient_number": "123456"}
+FINDINGS = """【予定・事務】
+★次回訪問日時 12/17
+★処方日数 28日
+【医学的な注意事項】
+★NSAIDs は避ける
+
+【プロブレム別のこれまでの経過】
+85歳女性・居宅
+#1 高血圧
+・11/19 140/80
+【本日の診察 2026/11/19 定期訪問（架空医師）】
+S) 変わりなし
+"""
+
+
+def appointment(**fields):
+    base = {"date": "2026-12-17", "startTime": "10:00", "staffIds": ["me"], "patientId": "p1",
+            "patientName": "架空 花子", "mark": ""}
+    return dict(base, **fields)
+
+
+class FakeBrowser:
+    def __init__(self, source, create="verified"):
+        self.source, self.create, self.calls = source, create, []
+
+    def run(self, action, **data):
+        self.calls.append((action, data))
+        if action == "search":
+            return {"status": "ok", "candidates": [PATIENT]}
+        if action == "regular_source":
+            return self.source
+        return {"status": self.create}
+
+
+class SelectionTest(unittest.TestCase):
+    def test_keeps_regular_visits_of_the_staff_only(self):
+        targets = regular_visits([
+            appointment(patientId="p1", startTime="11:00"),
+            appointment(patientId="p2", patientName="往診 太郎", mark="往"),
+            appointment(patientId="p3", patientName="看護 次郎", staffIds=["nurse", "me"]),
+            appointment(patientId=None, patientName=None, title="初診の人"),
+            appointment(patientId="p4", patientName="明日 三郎", date="2026-12-18"),
+            appointment(patientId="p5", patientName="初診 四郎", mark="初", startTime="09:00"),
+        ], "me", DAY)
+        self.assertEqual([t.patient_id for t in targets], ["p5", "p1"])
+
+    def test_next_date_is_the_first_visit_of_next_month(self):
+        [target] = regular_visits([appointment()], "me", DAY)
+        assign_next_dates([target], [appointment(), appointment(date="2027-01-28"),
+                                     appointment(date="2027-01-14"), appointment(date="2027-02-04")], DAY)
+        self.assertEqual((target.next_month, target.next_date), (["2027-01-14", "2027-01-28"], "2027-01-14"))
+        self.assertEqual(target.notes, [])
+
+    def test_leaves_next_date_empty_when_another_visit_is_left_this_month(self):
+        [target] = regular_visits([appointment()], "me", DAY)
+        assign_next_dates([target], [appointment(date="2026-12-24"), appointment(date="2027-01-14")], DAY)
+        self.assertIsNone(target.next_date)
+        self.assertIn("今月中にも予定があります", target.notes[0])
+
+    def test_leaves_next_date_empty_without_next_month_visits(self):
+        [target] = regular_visits([appointment()], "me", DAY)
+        assign_next_dates([target], [appointment()], DAY)
+        self.assertIsNone(target.next_date)
+        self.assertIn("1月の予定がありません", target.notes[0])
+
+    def test_month_start_crosses_the_year(self):
+        self.assertEqual((month_start(DAY, 1), month_start(DAY, 2)), (date(2027, 1, 1), date(2027, 2, 1)))
+
+
+class FindingsTest(unittest.TestCase):
+    def test_splits_cautions_and_problems_without_todays_note(self):
+        cautions, problems = split_findings(FINDINGS)
+        self.assertTrue(cautions.startswith("【予定・事務】") and cautions.endswith("★NSAIDs は避ける"))
+        self.assertTrue(problems.startswith("【プロブレム別のこれまでの経過】") and problems.endswith("・11/19 140/80"))
+        self.assertNotIn("S)", cautions + problems)
+
+    def test_missing_sections_are_empty(self):
+        self.assertEqual(split_findings("S) 変わりなし\nA/P) 継続"), ("", ""))
+
+
+class PrepareTest(unittest.TestCase):
+    def setUp(self):
+        [self.target] = regular_visits([appointment()], "me", DAY)
+        self.target.next_date = "2027-01-14"
+        self.source = {"status": "ok", "today_regular": False,
+                       "previous": {"date": "2026-11-19", "kind": "定期訪問", "findings": FINDINGS}}
+
+    def test_dry_run_does_not_write(self):
+        browser = FakeBrowser(self.source)
+        message, body = prepare_one(browser, self.target, DAY, apply=False)
+        self.assertTrue(message.endswith("作成予定"))
+        self.assertIn("#1 高血圧", body)
+        self.assertNotIn("regular_create", [action for action, _ in browser.calls])
+
+    def test_apply_sends_next_date_and_body(self):
+        browser = FakeBrowser(self.source)
+        message, _ = prepare_one(browser, self.target, DAY, apply=True)
+        self.assertTrue(message.endswith("「準備」で保存しました"))
+        action, data = browser.calls[-1]
+        self.assertEqual((action, data["date"], data["next_date"]), ("regular_create", "2026-12-17", "2027-01-14"))
+        self.assertEqual(data["save_as"], "prepared")
+        self.assertTrue(data["body"].startswith("【予定・事務】"))
+
+    def test_skips_when_todays_chart_exists(self):
+        browser = FakeBrowser(dict(self.source, today_regular=True))
+        message, _ = prepare_one(browser, self.target, DAY, apply=True)
+        self.assertIn("すでにあります", message)
+        self.assertNotIn("regular_create", [action for action, _ in browser.calls])
+
+    def test_unclear_save_is_reported(self):
+        message, _ = prepare_one(FakeBrowser(self.source, create="save_unverified"), self.target, DAY, apply=True)
+        self.assertIn("二重に作らない", message)
+
+
+class ResultTest(unittest.TestCase):
+    def test_hold_left_without_prepare_is_reported(self):
+        [target] = regular_visits([appointment()], "me", DAY)
+        source = {"status": "ok", "today_regular": False,
+                  "previous": {"date": "2026-11-19", "kind": "定期訪問", "findings": FINDINGS}}
+        message, _ = prepare_one(FakeBrowser(source, create="held_only"), target, DAY, apply=True)
+        self.assertIn("「準 備」を押してください", message)
+
+
+if __name__ == "__main__":
+    unittest.main()

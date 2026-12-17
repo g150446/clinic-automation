@@ -96,7 +96,7 @@ FAXから患者を照合できたときは、日本時間の受信日で「文�
 **文書カルテ登録時の指示**。保存前に、新規の文書カルテに前回から自動コピーされた院外・院内処方とレセプト算定オーダーを削除する。対象は今回の未保存の文書カルテに限る。処方欄と算定・行為欄が空であることを確認してから、FAXの所見と添付画像を保存する。空欄を確認できない場合は保留する。
 
 1. [agent-browser と Chromium](https://agent-browser.dev/installation) をローカルに用意します。`cargo build --release --locked --manifest-path ../ehr-browser/Cargo.toml` で `ehr-browser` をビルドし、モバカル画面に表示される医院名と実行ファイルの絶対パスを `.env` に設定します。`agent-browser` が常駐時の `PATH` にない場合は `EHR_AGENT_BROWSER_PATH` も指定します。
-2. FAX botと同じmacOSユーザーで `ehr-browser mobacal login` を実行し、専用ブラウザのウィンドウで手動ログインしてからターミナルで Enter を押します。実行ファイルのパスを `.env` で指定した場合は、手動実行時も同じ実行ファイルと環境変数を使います。`FAX_MOVACAL_URL` を変更した場合は `login --url` に同じURLを指定します。ログインの失効時や専用ブラウザの終了後は、同じコマンドで再ログインします。
+2. FAX botと同じmacOSユーザーで `ehr-browser mobacal login` を実行し、専用ブラウザのウィンドウで手動ログインしてからターミナルで Enter を押します。ログインは自動にもできます。Mac のキーチェーンに、サービス名 `ehr-browser.mobacal`・アカウントにモバカルのログインID・パスワードにモバカルのパスワード、の項目を1つ作り、`ehr-browser mobacal login --clinic 医院名` を一度手で実行してキーチェーンの確認で「常に許可」を選びます（ehr-browser を作り直したあとも同じ）。以後はログイン画面が出たら ehr-browser が自分でログインします。ログインを拒否されたときは自動ログインを止めるので、キーチェーンの項目を直してから同じコマンドを実行し直してください。実行ファイルのパスを `.env` で指定した場合は、手動実行時も同じ実行ファイルと環境変数を使います。`FAX_MOVACAL_URL` を変更した場合は `login --url` に同じURLを指定します。ログインの失効時や専用ブラウザの終了後は、同じコマンドで再ログインします。
 3. 同じユーザーで Codex CLI にログインし、常駐に使うPythonに `python3 -m pip install PyMuPDF` で画像化の依存関係を入れます。既存のSlack通知には従来どおりOpenRouterを使います。カルテ登録用の画像と全文の抽出にはCodexを使います。
 4. 既存サービスを再起動する前に `FAX_MOVACAL_FROM` に今後の開始日時を設定し、常駐と同じPythonで `python3 fax_watcher.py --movacal-check` を実行します。このコマンドは受信、Slack投稿、カルテ保存をせず、Codexの認証とモバカルのログインを確認します。許可済みのテスト用カルテでフォーム入力・画像添付・保存後の再表示まで検証してから、常駐を切り替えます。
 
