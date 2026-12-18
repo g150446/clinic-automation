@@ -10,7 +10,7 @@ import json
 import threading
 import time
 
-from capture_destinations import ConfigError, folder_choice, render
+from capture_destinations import PATIENT_HANDLERS, ConfigError, folder_choice, render
 from capture_handlers import decided, file_values
 from capture_triage import ROTATIONS
 
@@ -69,7 +69,7 @@ def blocks(job, destinations):
     details = []
     if decision.get("document_date"):
         details.append(f"*日付* {decision['document_date']}")
-    if destination and destination["handler"] == "movacal":
+    if destination and destination["handler"] in PATIENT_HANDLERS:
         patient = decision.get("patient")
         if patient:
             details.append(f"*患者* {patient['name']}（{patient.get('birth_date', '')} No.{patient.get('patient_number', '')}）")
@@ -110,7 +110,7 @@ def blocks(job, destinations):
              "initial_option": current, "options": categories[-100:]},
         ]
         candidates = decision.get("patients") or []
-        if destination["handler"] == "movacal" and candidates:
+        if destination["handler"] in PATIENT_HANDLERS and candidates:
             select = {"type": "static_select", "action_id": "patient", "placeholder": plain("患者"),
                       "options": [option(patient_label(c), str(i)) for i, c in enumerate(candidates)]}
             chosen = decision.get("patient_choice", 0)
@@ -238,6 +238,10 @@ def modal_fields(handler, decision):
                    ("patient_birth_date", "生年月日（YYYY-MM-DD、同姓同名のとき）", "text"),
                    ("document_type", "文書の種類", "text"),
                    ("transcript", "カルテ本文", "multiline")]
+    elif handler == "movacal_box":
+        fields += [("patient_name", "患者のフルネーム（モバカルで照合）", "text"),
+                   ("patient_birth_date", "生年月日（YYYY-MM-DD、同姓同名のとき）", "text"),
+                   ("title", "題名（書類BOXのファイル名とコメント）", "text")]
     elif handler == "accounting":
         fields += [("vendor", "取引先", "text"), ("amount", "金額（円、数字のみ）", "text"),
                    ("tax_rate", "税率", "text"), ("account_item", "勘定科目", "text"),
@@ -384,7 +388,7 @@ def register(app, store, destinations, directory, approvers, wake, notifier):
             decision = decided(job)
             job["edits"].update(destination=target["id"], category=next(iter(target["categories"])),
                                 patient=None, patient_choice=None, new_folder="")
-            if target["handler"] == "movacal" and not decision.get("patients") and directory:
+            if target["handler"] in PATIENT_HANDLERS and not decision.get("patients") and directory:
                 job["edits"]["patients"] = directory.candidates(
                     decision.get("patient_name", ""), decision["document_date"],
                     decision.get("patient_birth_date", ""))

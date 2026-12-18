@@ -45,6 +45,8 @@ def submit_document(browser, record, persist, request):
     record["status"] is "attempted" while a save may have happened; persist() stores it first, so a
     crash never leads to a second document. Returns None when verified, otherwise a review reason
     ("browser" or "save"). Raises LoginRequired when nothing was saved and a retry is safe.
+    An attempted chart that verification does not find is never created again: a saved chart can
+    be missed (on 2026-12-18 one was saved while the history did not show it yet).
     """
     ambiguous = record["status"] == "attempted"
     action = "verify" if ambiguous else "create"
@@ -123,7 +125,9 @@ def find_caravan_patient(browser, name, number):
 class EhrBrowser:
     # Creating a 中断 regular-visit chart starts the chart and waits for its save.
     # Listing up to 300 patients reads three list pages.
-    TIMEOUTS = {"regular_create": 420, "recent_patients": 240}
+    TIMEOUTS = {"regular_create": 420, "recent_patients": 240, "create": 300}
+    # ehr-browser's stderr: which save stage was reached and which dialogs appeared.
+    LOG = Path(os.environ.get("EHR_BROWSER_LOG") or Path(__file__).resolve().parent / "ehr-browser.log")
 
     def __init__(self, binary, base, clinic):
         self.binary = binary
@@ -144,18 +148,39 @@ class EhrBrowser:
         try:
             result = subprocess.run(
                 [binary, "mobacal", "fax", "--stdio"], input=json.dumps(payload, ensure_ascii=False),
-                text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 timeout=self.TIMEOUTS.get(action, 120), check=True, env=env,
             )
+            self.keep_log(action, result.stderr)
             answer = json.loads(result.stdout)
             if isinstance(answer, dict) and isinstance(answer.get("status"), str):
                 if answer["status"] not in {"runtime_error", "session_busy", "backend_unavailable"}:
                     return answer
                 if action == "check":
                     return answer
+        except subprocess.TimeoutExpired as exc:
+            self.keep_log(action, exc.stderr, f"{exc.timeout}秒で打ち切り")
+        except subprocess.CalledProcessError as exc:
+            self.keep_log(action, exc.stderr, f"終了コード {exc.returncode}")
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         raise BrowserUnavailable("ehr-browser のモバカル操作が完了しませんでした。")
+
+    def keep_log(self, action, stderr, outcome=""):
+        """Append ehr-browser's stage messages (references, dialog kinds; no chart text) to LOG."""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        lines = [line for line in (stderr or "").splitlines() if line.strip()][-40:]
+        if not lines and not outcome:
+            return
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        text = "".join(f"{stamp} {action}: {line}\n" for line in lines + ([outcome] if outcome else []))
+        try:
+            descriptor = os.open(self.LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(descriptor, "a", encoding="utf-8") as log:
+                log.write(text)
+        except OSError:
+            pass
 
 
 class MovacalQueue:

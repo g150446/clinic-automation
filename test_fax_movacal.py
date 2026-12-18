@@ -49,10 +49,25 @@ class PatientNumberTests(unittest.TestCase):
         self.assertIsNone(patient_by_number([dict(PATIENT, id="x")], "123456"))
 
 
+class BrowserLogTests(unittest.TestCase):
+    def test_keeps_stage_messages_and_timeouts(self):
+        with tempfile.TemporaryDirectory() as root:
+            browser = EhrBrowser("ehr-browser", "https://example.invalid/", "架空クリニック")
+            browser.LOG = Path(root) / "ehr-browser.log"
+            browser.keep_log("create", "fax save stage: dialog=confirm accepted=true\n\n")
+            browser.keep_log("create", b"", "300秒で打ち切り")
+            browser.keep_log("search", "")
+            lines = browser.LOG.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].endswith("create: fax save stage: dialog=confirm accepted=true"))
+            self.assertTrue(lines[1].endswith("create: 300秒で打ち切り"))
+            self.assertEqual(browser.LOG.stat().st_mode & 0o777, 0o600)
+
+
 class BrowserTransportTests(unittest.TestCase):
     def test_uses_stdio_and_keeps_fax_text_and_secrets_out_of_arguments(self):
         browser = EhrBrowser(None, "https://s2.movacal.net/25.6/", "架空医院")
-        result = SimpleNamespace(stdout='{"status":"verified"}')
+        result = SimpleNamespace(stdout='{"status":"verified"}', stderr="")
         with patch.dict(os.environ, {"EHR_AGENT_BROWSER_PATH": "/fixture/agent-browser",
                                      "SLACK_BOT_TOKEN": "fixture-secret"}), \
                 patch("fax_movacal.executable", return_value="/fixture/ehr-browser"), \

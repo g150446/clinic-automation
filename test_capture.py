@@ -12,12 +12,12 @@ import uuid
 
 from capture_destinations import (ConfigError, Destinations, add_category, folder_choice, parse, render,
                                   template_values)
-from capture_handlers import NeedsReview, Retry, movacal, reference
+from capture_handlers import NeedsReview, Retry, movacal, movacal_box, reference
 from capture_relocate import plan
 from capture_server import accept, make_handler, peer_allowed, Rejected, TailscaleAuthorizer, watch
 from capture_slack import NEW_FOLDER, blocks, register, submitted_edits
 from capture_store import Store
-from capture_triage import PatientDirectory, normalized, rank_patients, rotated
+from capture_triage import MOVACAL_MAX_SIDE, PatientDirectory, normalized, rank_patients, rotated, to_png
 from capture_worker import Worker
 
 try:
@@ -38,6 +38,7 @@ def config(root):
         {"id": "docs", "label": "書類", "handler": "archive", "root": str(root / "書類"),
          "categories": {"契約": "取引先関連"}, "path": "{folder}/{year}", "filename": "{date}_{title}",
          "new_folders": True},
+        {"id": "box", "label": "患者の書類", "handler": "movacal_box", "categories": ["検査結果", "介護保険証"]},
     ]}
 
 
@@ -226,6 +227,17 @@ class TriageTests(Fixture):
         self.assertEqual(normalized(proposal(), destinations, taken, 2)["rotations"], [0, 0])
 
     @unittest.skipIf(pymupdf is None, "PyMuPDF is required for image conversion")
+    def test_to_png_scales_to_the_longest_side(self):
+        source = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 2400, 1800), False)
+        source.clear_with(200)
+        path = self.root / "s.jpg"
+        path.write_bytes(source.tobytes("jpeg"))
+        small = pymupdf.Pixmap(str(to_png(path, self.root / "m.png", MOVACAL_MAX_SIDE, 90)))
+        self.assertEqual((small.width, small.height), (1200, 1600))
+        large = pymupdf.Pixmap(str(to_png(path, self.root / "l.png")))
+        self.assertEqual((large.width, large.height), (2400, 1800))
+
+    @unittest.skipIf(pymupdf is None, "PyMuPDF is required for image conversion")
     def test_rotated_turns_clockwise_pixel_for_pixel(self):
         source = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 4, 2), False)
         source.clear_with(255)
@@ -393,6 +405,51 @@ class MovacalTests(Fixture):
         browser.run.return_value = {"status": "ok", "candidates": [PATIENT, dict(PATIENT, id="33")]}
         with self.assertRaises(NeedsReview):
             self.run_handler(browser)
+
+
+class MovacalBoxTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        photo = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 30), False).tobytes("jpeg")
+        self.capture_id = self.receive([photo, photo], comment="やまだ 採血")
+        self.destination = self.destinations.get()[0]["box"]
+        self.store.update(self.capture_id, lambda j: j.update(proposal=proposal(
+            destination="box", category="検査結果", title="採血結果", document_date="2026-12-04",
+            patient=PATIENT, rotations=[90, 0])))
+
+    def run_handler(self, browser):
+        job = self.store.read(self.capture_id)
+        return movacal_box(self.store, job, self.destination, {"browser": browser})
+
+    def test_uploads_upright_jpegs_with_the_reference_once(self):
+        browser = Mock()
+        browser.run.return_value = {"status": "verified"}
+        message = self.run_handler(browser)
+        self.assertIn("書類BOX（検査結果）に2枚", message)
+        action, request = browser.run.call_args.args[0], browser.run.call_args.kwargs
+        self.assertEqual(action, "box_upload")
+        ref = reference(self.capture_id)
+        self.assertEqual(request["images"], [f"{ref}-001.jpg", f"{ref}-002.jpg"])
+        self.assertEqual((request["category"], request["title"], request["date"]),
+                         ("検査結果", "採血結果", "2026-12-04"))
+        self.assertTrue(request["comment"].endswith(f"登録識別子 {ref}"))
+        first = pymupdf.Pixmap(request["files"][0])
+        self.assertEqual((first.width, first.height), (30, 40))  # turned 90°
+        self.assertEqual(self.run_handler(browser), message)
+        self.assertEqual(browser.run.call_count, 1)
+
+    def test_unconfirmed_upload_is_sent_again_and_bad_category_needs_review(self):
+        browser = Mock()
+        browser.run.return_value = {"status": "save_unverified"}
+        with self.assertRaisesRegex(NeedsReview, "まだ入っていない写真だけ"):
+            self.run_handler(browser)
+        browser.run.return_value = {"status": "category_unverified"}
+        with self.assertRaisesRegex(NeedsReview, "区分「検査結果」"):
+            self.run_handler(browser)
+        browser.run.return_value = {"status": "login_required"}
+        with self.assertRaises(Retry):
+            self.run_handler(browser)
+        self.assertEqual({c.args[0] for c in browser.run.call_args_list}, {"box_upload"})
 
 
 class FakeApp:

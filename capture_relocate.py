@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import sys
 
-from capture_destinations import ConfigError, Destinations, render, unique
+from capture_destinations import PATIENT_HANDLERS, ConfigError, Destinations, render, unique
 from capture_store import Store
 
 
@@ -27,7 +27,7 @@ def plan(store, destinations):
     moves, problems = [], []
     for entry in latest.values():
         destination = destinations.get(entry["destination"])
-        if destination is None or destination["handler"] == "movacal":
+        if destination is None or destination["handler"] in PATIENT_HANDLERS:
             continue
         values = dict(entry["values"])
         values["folder"] = destination["categories"].get(values["category"], values["folder"])

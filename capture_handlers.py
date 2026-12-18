@@ -8,9 +8,11 @@ from hashlib import sha256
 import shutil
 
 from capture_destinations import render, template_values, unique
-from capture_triage import rotation_for, save_rotated_jpeg, to_png
+from capture_triage import MOVACAL_MAX_SIDE, rotation_for, save_rotated_jpeg, to_jpeg, to_png
 from fax_movacal import (TEMPORARY_BROWSER, BrowserUnavailable, LoginRequired, resolve_patient,
                          submit_document)
+
+LOGIN = "モバカルのログインが切れています（`ehr-browser mobacal login`）"
 
 
 class Retry(RuntimeError):
@@ -125,7 +127,7 @@ def movacal(store, job, destination, services):
     for number, photo in enumerate(store.photos(job), 1):
         name = f"{ref}-{number:03}.png"
         if not (folder / name).is_file():
-            to_png(photo, folder / name, rotation=rotation_for(decision, number - 1))
+            to_png(photo, folder / name, MOVACAL_MAX_SIDE, rotation_for(decision, number - 1))
         names.append(name)
         files.append(str((folder / name).resolve()))
     request = dict(patient=record["patient"], reference=ref, date=decision["document_date"],
@@ -155,6 +157,68 @@ def movacal(store, job, destination, services):
     return record["message"]
 
 
+def box_comment(job, decision, ref):
+    """The 書類BOX comment: what it is, its date, and the reference that finds it again."""
+    title = " ".join((decision.get("title") or decision["category"]).split())[:60]
+    return (f"{title}（書類の日付 {decision['document_date']}、"
+            f"{job['taken_at'][:10]} スマホ撮影） 登録識別子 {ref}")
+
+
+BOX_REVIEWS = {
+    "category_unverified": "モバカルの書類BOXに区分「{category}」が見つかりません。区分を選び直してください。",
+    "conflict": "書類BOXに、この撮影の登録識別子が付いた別名のファイルがあります。モバカルで確認してください。",
+    "patient_unverified": "モバカルで患者を確認できませんでした。患者を確認してからもう一度承認してください。",
+}
+
+
+def movacal_box(store, job, destination, services):
+    """Add the photos to the patient's 書類BOX. Safe to repeat: ehr-browser reads the box first
+    and sends only the photos that are not there yet."""
+    browser = services["browser"]
+    if browser is None:
+        raise NeedsReview("モバカルへの登録が設定されていません（FAX_MOVACAL_CLINIC など）。")
+    decision = decided(job)
+    record = job.setdefault("movacal_box", {"status": "pending", "reference": reference(job["id"])})
+    if record["status"] == "done":
+        return record["message"]
+    if "patient" not in record:
+        record["patient"] = decision.get("patient") or find_patient(browser, decision)
+        store.write(job)
+
+    ref = record["reference"]
+    folder = store.photo_dir(job["id"]) / "box"
+    names, files = [], []
+    for number, photo in enumerate(store.photos(job), 1):
+        name = f"{ref}-{number:03}.jpg"
+        if not (folder / name).is_file():
+            to_jpeg(photo, folder / name, rotation=rotation_for(decision, number - 1))
+        names.append(name)
+        files.append(str((folder / name).resolve()))
+    request = dict(patient=record["patient"], reference=ref, date=decision["document_date"],
+                   category=decision["category"], title=decision.get("title", ""),
+                   comment=box_comment(job, decision, ref), images=names, files=files,
+                   attachment_dir=str(folder.resolve()))
+    try:
+        result = browser.run("box_upload", **request)["status"]
+    except BrowserUnavailable:
+        raise Retry("モバカルの操作が完了しませんでした") from None
+    if result in TEMPORARY_BROWSER:
+        raise Retry(LOGIN)
+    if result != "verified":
+        if result == "patient_unverified":
+            record.pop("patient", None)  # approving again uses the patient chosen then
+        store.write(job)
+        raise NeedsReview(BOX_REVIEWS.get(result, "書類BOXへの登録を確認できませんでした。もう一度承認すると、"
+                                          "まだ入っていない写真だけを追加します。").format(category=decision["category"]))
+    patient = record["patient"]
+    record["status"] = "done"
+    record["message"] = (f"モバカルの書類BOX（{decision['category']}）に{len(names)}枚登録しました: "
+                         f"{patient['name']}さん（{decision['document_date']}、`{ref}`）")
+    store.write(job)
+    return record["message"]
+
+
 def handler_for(destination):
     from accounting.inbox import accounting
-    return {"archive": archive, "movacal": movacal, "accounting": accounting}[destination["handler"]]
+    return {"archive": archive, "movacal": movacal, "movacal_box": movacal_box,
+            "accounting": accounting}[destination["handler"]]

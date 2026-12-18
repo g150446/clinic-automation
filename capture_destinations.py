@@ -12,7 +12,9 @@ import tempfile
 from string import Formatter
 import unicodedata
 
-HANDLERS = {"movacal", "accounting", "archive"}
+HANDLERS = {"movacal", "movacal_box", "accounting", "archive"}
+# Handlers that register in MobaCal for a patient (no folder of their own).
+PATIENT_HANDLERS = {"movacal", "movacal_box"}
 FIELDS = {"date", "year", "month", "category", "folder", "title", "vendor", "amount"}
 UNSAFE = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]+')
 
@@ -57,7 +59,7 @@ def parse(data):
             "categories": categories,
             "new_folders": new_folders,
         }
-        if handler != "movacal":
+        if handler not in PATIENT_HANDLERS:
             root = raw.get("root")
             if not isinstance(root, str) or not root.strip():
                 raise ConfigError(f"{ident}: root（保存先のフォルダー）を指定してください。")

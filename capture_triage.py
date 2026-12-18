@@ -8,13 +8,16 @@ import re
 import time
 import unicodedata
 
-from capture_destinations import folder_choice
+from capture_destinations import PATIENT_HANDLERS, folder_choice
 from fax_documents import name_key, object_schema
 from fax_movacal import patient_by_number, resolve_patient
 from fetch_lolipop_mail import save_file
 
 STRING = {"type": "string"}
 MAX_SIDE = 2400
+# MobaCal takes up to three images in one save; at 2400 px a PNG of a document photo is about
+# 7 MB, and three of them (about 21 MB) did not save. At 1600 px each is about 3.5 MB.
+MOVACAL_MAX_SIDE = 1600
 MAX_CANDIDATES = 3
 ROTATIONS = (0, 90, 180, 270)
 
@@ -35,7 +38,7 @@ PROMPT = """日本の在宅医療クリニックのスタッフがスマート�
 - summary は Slack で承認する人が写真を見ずに判断できる、日本語2〜4文の要約。
 - title は保存ファイル名にする短い題名（日本語20字以内）。
 - document_date は書類の日付（YYYY-MM-DD）。書類に日付がなければコメントの日付、どちらもなければ撮影日。
-- 診療の写真では、patient_name にコメントや書類に書かれた患者の名前（一部やひらがなでもよい）を、
+- 診療の写真と患者の書類では、patient_name にコメントや書類に書かれた患者の名前（一部やひらがなでもよい）を、
   patient_birth_date に書類に明記された生年月日（YYYY-MM-DD、なければ空）を入れる。
   患者の名前は推測で補わない。
 - transcript は写真の文字を正確に書き写す（採血結果は「項目 値 単位 基準値」を1行ずつ、
@@ -98,15 +101,28 @@ def rotation_for(decision, index):
     return rotations[index] if index < len(rotations) else 0
 
 
+def upright(source, max_side=MAX_SIDE, rotation=0):
+    """Pixmap of the photo turned upright, no larger than max_side."""
+    import pymupdf
+
+    raster = rotated(source, rotation)
+    longest = max(raster.width, raster.height)
+    if longest > max_side:
+        scale = max_side / longest
+        raster = pymupdf.Pixmap(raster, max(1, round(raster.width * scale)),
+                                max(1, round(raster.height * scale)))
+    return raster
+
+
 def to_png(source, destination, max_side=MAX_SIDE, rotation=0):
     """JPEG from the phone → PNG turned upright, no larger than max_side (MobaCal and the LLM take PNG)."""
-    raster = rotated(source, rotation)
-    longest, halvings = max(raster.width, raster.height), 0
-    while longest >> halvings > max_side:
-        halvings += 1
-    if halvings:
-        raster.shrink(halvings)  # each step halves width and height
-    save_file(destination, raster.tobytes("png"))
+    save_file(destination, upright(source, max_side, rotation).tobytes("png"))
+    return destination
+
+
+def to_jpeg(source, destination, max_side=MAX_SIDE, rotation=0):
+    """JPEG from the phone → JPEG turned upright, no larger than max_side (MobaCal's 書類BOX)."""
+    save_file(destination, upright(source, max_side, rotation).tobytes("jpeg", jpg_quality=90))
     return destination
 
 
@@ -247,7 +263,7 @@ def triage(job, photos, llm, destinations, directory, work_dir):
     proposal = normalized(llm.extract(prompt, images, schema(destinations)), destinations,
                           job.get("taken_at") or datetime.now().isoformat(), len(photos))
     proposal["patients"] = []
-    if destinations[proposal["destination"]]["handler"] == "movacal" and directory is not None:
+    if destinations[proposal["destination"]]["handler"] in PATIENT_HANDLERS and directory is not None:
         proposal["patients"] = directory.candidates(
             proposal["patient_name"], proposal["document_date"], proposal["patient_birth_date"])
     return proposal
