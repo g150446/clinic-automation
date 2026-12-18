@@ -122,7 +122,8 @@ def find_caravan_patient(browser, name, number):
 
 class EhrBrowser:
     # Creating a 準備 regular-visit chart saves twice and waits for each save.
-    TIMEOUTS = {"regular_create": 420}
+    # Listing up to 300 patients reads three list pages.
+    TIMEOUTS = {"regular_create": 420, "recent_patients": 240}
 
     def __init__(self, binary, base, clinic):
         self.binary = binary

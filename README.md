@@ -163,6 +163,24 @@ launchctl bootout gui/$(id -u)/jp.clinic.visit-karte-check        # 停止
 
 Mac がスリープしている間（ふたを閉じたときなど）は起動も確認も止まり、復帰後に遅れて行います。時刻どおりに確認するには、電源につないでスリープさせないでください。node を入れ直してフォルダーが変わったら、登録し直してください。
 
+## movacal_new_patients.py（モバカルの新しい患者を Open Caravan の取込 CSV にする）
+
+モバカルで新しく登録した患者のうち、Open Caravan にまだない人を、Open Caravan の「CSV取込」（患者）で取り込める CSV に書き出します。Open Caravan には直接登録しません。
+
+```sh
+python3 movacal_new_patients.py --dry-run             # 新しい患者を表示するだけ
+python3 movacal_new_patients.py                       # movacal_patients/新規患者_YYYY-MM-DD_HHMM.csv を書き出す
+python3 movacal_new_patients.py --include-outpatient  # 訪問先区分が「外来」の患者も含める
+```
+
+- モバカルは ehr-browser の `recent_patients`・`patient_profile`（読み取りだけ）で読みます。FAX 監視と同じ専用セッションとログインを使い、使用中のときは30秒おきに3回まで試します。`.env` の `FAX_MOVACAL_CLINIC`・`EHR_BROWSER_PATH`（`FAX_MOVACAL_URL` は省略可）と、Open Caravan の患者を読むための `CARAVAN_MCP_DIR` が必要です。
+- モバカルには登録日がないため、患者一覧を ID の新しい順に読み、Open Caravan に同じ患者番号がない人を集めます。登録済みの患者が20人続いたところで止めます（100人で足りなければ300人まで読みます）。
+- 訪問先区分が「外来」の患者は対象にしません（人数だけ表示します）。
+- CSV の列は Open Caravan のテンプレートと同じ（患者番号・氏名・ふりがな・住所・施設名・モバカルURL・申し送り）です。ふりがなはモバカルのカナ、住所は訪問先住所（郵便番号を除く）、モバカルURL は患者画面の URL です。申し送りは空欄です。
+- 施設名は、モバカルの訪問先名称が Open Caravan の施設名と同じとき（空白と全角・半角の違いは無視）だけ入れます。違うときは空欄にして「施設を確認」と表示するので、取り込んだあとに患者の編集画面で施設を選んでください。
+- 取り込むときは、Open Caravan の「CSV取込」で「患者」を選んでファイルを開き、プレビューですべての行が「追加」になっていることを確かめます。「更新」の行があれば取り込まないでください（Open Caravan の有効な患者しか照合できないため、無効にした患者と番号が同じだと、申し送りなどが空で上書きされます）。
+- CSV には患者情報が入るので、`movacal_patients/`（権限 700、ファイルは 600）に書き出し、Git の対象外です。取り込んだら削除してください。
+
 ## capture_server.py（スマホで撮影した書類の受信・振り分け・Slack 承認）
 
 Android アプリ [clinic-capture-android](../clinic-capture-android) で撮った写真とコメントを Tailscale 経由で受け取ります。LLM が送り先（診療・会計・クリニックの書類）と内容を推測し、プライベートチャンネル #capture-approval に**文字だけ**で投稿します（写真は Slack に上げません）。承認されたものだけを処理します。
