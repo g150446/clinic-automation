@@ -3,7 +3,8 @@
 from datetime import date
 import unittest
 
-from visit_karte_prepare import assign_next_dates, month_start, prepare_one, regular_visits, split_findings
+from visit_karte_prepare import (assign_next_dates, month_start, prepare_one, regular_visits, select_targets,
+                                 split_findings)
 
 DAY = date(2026, 12, 17)
 PATIENT = {"id": "22", "name": "架空 花子", "birth_date": "1940-03-11", "patient_number": "123456"}
@@ -23,7 +24,7 @@ S) 変わりなし
 
 
 def appointment(**fields):
-    base = {"date": "2026-12-17", "startTime": "10:00", "staffIds": ["me"], "patientId": "p1",
+    base = {"date": "2026-12-17", "startTime": "10:00", "endTime": "10:30", "staffIds": ["me"], "patientId": "p1",
             "patientName": "架空 花子", "mark": ""}
     return dict(base, **fields)
 
@@ -116,12 +117,28 @@ class PrepareTest(unittest.TestCase):
     def test_apply_sends_next_date_and_body(self):
         browser = FakeBrowser(self.source)
         message, _ = prepare_one(browser, self.target, DAY, apply=True)
-        self.assertTrue(message.endswith("「準備」で保存しました"))
+        self.assertTrue(message.endswith("「中断」で保存しました"))
+        self.assertIn("診療時刻 10:00〜10:30", message)
         action, data = browser.calls[-1]
         self.assertEqual((action, data["date"], data["next_date"], data["next_time"]),
                          ("regular_create", "2026-12-17", "2027-01-14", "10:30"))
-        self.assertEqual(data["save_as"], "prepared")
+        self.assertEqual((data["start_time"], data["end_time"]), ("10:00", "10:30"))
+        self.assertEqual(data["save_as"], "held")
         self.assertTrue(data["body"].startswith("【予定・事務】"))
+
+    def test_visit_times_are_left_empty_when_caravan_cannot_give_them(self):
+        for start, end in [("10:00", ""), ("10:30:00", "10:00"), ("", "")]:
+            self.target.start, self.target.end = start, end
+            browser = FakeBrowser(self.source)
+            message, _ = prepare_one(browser, self.target, DAY, apply=True)
+            self.assertIn("時刻はモバカルの既定のまま", message)
+            self.assertEqual((browser.calls[-1][1]["start_time"], browser.calls[-1][1]["end_time"]), ("", ""))
+
+    def test_visit_times_drop_seconds(self):
+        self.target.start, self.target.end = "09:30:00", "10:05:00"
+        browser = FakeBrowser(self.source)
+        prepare_one(browser, self.target, DAY, apply=True)
+        self.assertEqual((browser.calls[-1][1]["start_time"], browser.calls[-1][1]["end_time"]), ("09:30", "10:05"))
 
     def test_skips_when_todays_chart_exists(self):
         browser = FakeBrowser(dict(self.source, today_regular=True))
@@ -156,7 +173,7 @@ class PatientNumberTest(unittest.TestCase):
             else _run(action, **data))
         message, _ = prepare_one(browser, self.target("123456"), DAY, apply=True)
         self.assertIn("氏名の表記が違います", message)
-        self.assertTrue(message.endswith("「準備」で保存しました"))
+        self.assertTrue(message.endswith("「中断」で保存しました"))
 
     def test_an_unknown_number_is_not_matched_by_name(self):
         browser = FakeBrowser(self.SOURCE)
@@ -171,13 +188,25 @@ class PatientNumberTest(unittest.TestCase):
         self.assertIn("氏名で照合", message)
 
 
-class ResultTest(unittest.TestCase):
-    def test_hold_left_without_prepare_is_reported(self):
-        [target] = regular_visits([appointment()], "me", DAY)
-        source = {"status": "ok", "today_regular": False,
-                  "previous": {"date": "2026-11-19", "kind": "定期訪問", "findings": FINDINGS}}
-        message, _ = prepare_one(FakeBrowser(source, create="held_only"), target, DAY, apply=True)
-        self.assertIn("「準 備」を押してください", message)
+class SelectTest(unittest.TestCase):
+    def targets(self):
+        appointments = [appointment(), appointment(patientId="p2", patientName="架空 太郎", startTime="11:00")]
+        return regular_visits(appointments, "me", DAY, {"p1": "123456"})
+
+    def test_selects_by_patient_number(self):
+        selected, missing = select_targets(self.targets(), ["123456"])
+        self.assertEqual([target.patient_id for target in selected], ["p1"])
+        self.assertEqual(missing, [])
+
+    def test_selects_by_name_ignoring_spaces_and_width(self):
+        selected, missing = select_targets(self.targets(), ["架空　太郎"])
+        self.assertEqual([target.patient_id for target in selected], ["p2"])
+        self.assertEqual(missing, [])
+
+    def test_reports_keys_matching_nobody(self):
+        selected, missing = select_targets(self.targets(), ["123456", "999999"])
+        self.assertEqual([target.patient_id for target in selected], ["p1"])
+        self.assertEqual(missing, ["999999"])
 
 
 if __name__ == "__main__":

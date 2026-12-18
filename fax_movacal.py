@@ -121,7 +121,7 @@ def find_caravan_patient(browser, name, number):
 
 
 class EhrBrowser:
-    # Creating a 準備 regular-visit chart saves twice and waits for each save.
+    # Creating a 中断 regular-visit chart starts the chart and waits for its save.
     # Listing up to 300 patients reads three list pages.
     TIMEOUTS = {"regular_create": 420, "recent_patients": 240}
 

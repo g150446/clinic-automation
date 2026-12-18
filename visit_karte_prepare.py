@@ -11,16 +11,18 @@
    定期訪問・往診・初診のうち最新）の所見から、注意事項（★、【予定・事務】【医学的な注意事項】）と
    プロブレムリスト（【プロブレム別のこれまでの経過】）を抜き出す。
 4. 本日の定期訪問カルテを新規作成し、次回予定日の欄と所見（注意事項＋プロブレムリスト）を入れ、
-   前回から自動で入る処方（院外・院内）と行為（算定）をすべて削除してから「中断」（仮登録）で保存し、
-   続けてそのカルテの編集画面で「準 備」にする（「編集完了」にはしない。診察後に医師が書き足して完了にする）。
-   本日の定期訪問カルテ（準備・完了を問わない）がすでにある患者は作らない。
+   診療開始・終了時刻に caravan の予定の開始・終了時刻を入れ、
+   前回から自動で入る処方（院外・院内）と行為（算定）をすべて削除してから「中断」（仮登録）で保存する
+   （「準備」や「編集完了」にはしない。診察後に医師が書き足して完了にする）。
+   本日の定期訪問カルテ（中断・準備・完了を問わない）がすでにある患者は作らない。
 
 既定は確認だけ（--apply を付けたときだけモバカルに書き込む）。caravan の予定は読むだけで変えない。
 
 使い方:
   python3 visit_karte_prepare.py --caravan-only   # caravan だけ見て、対象者と次回予定日を表示
   python3 visit_karte_prepare.py                  # モバカルも読んで、作るカルテの中身を表示（書き込まない）
-  python3 visit_karte_prepare.py --apply          # カルテを作成し「準備」で保存する
+  python3 visit_karte_prepare.py --apply          # カルテを作成し「中断」で保存する
+  python3 visit_karte_prepare.py --patient 123456 --apply   # 今日の対象者のうちこの患者だけ（患者番号か氏名。複数回指定可）
 """
 
 import argparse
@@ -48,6 +50,7 @@ class Target:
     start: str
     mark: str
     number: str = ""
+    end: str = ""
     next_month: list = field(default_factory=list)
     this_month: list = field(default_factory=list)
     next_date: str | None = None
@@ -73,8 +76,20 @@ def regular_visits(appointments, staff_id, day, numbers=None):
             continue
         targets.setdefault(item["patientId"], Target(item["patientId"], item["patientName"],
                                                      item.get("startTime", ""), item.get("mark") or "",
-                                                     (numbers or {}).get(item["patientId"], "")))
+                                                     (numbers or {}).get(item["patientId"], ""),
+                                                     item.get("endTime") or ""))
     return list(targets.values())
+
+
+def select_targets(targets, keys):
+    """keys（caravan の患者番号か氏名）に当たる対象者と、どれにも当たらなかった key を返す。"""
+    def matches(target, key):
+        key = key.strip()
+        return (target.number and target.number == key) or name_key(target.name) == name_key(key)
+
+    selected = [target for target in targets if any(matches(target, key) for key in keys)]
+    missing = [key for key in keys if not any(matches(target, key) for target in targets)]
+    return selected, missing
 
 
 def assign_next_dates(targets, appointments, day):
@@ -100,6 +115,17 @@ def next_start(appointments, patient_id, day):
                    if item.get("patientId") == patient_id and item.get("date") == day)
     times = [value[:5] for value in times if re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", value)]
     return times[0] if times else ""
+
+
+def hhmm(value):
+    """caravan の時刻（HH:MM または HH:MM:SS）を HH:MM に。形が違えば空。"""
+    return value[:5] if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?", value or "") else ""
+
+
+def visit_times(target):
+    """カルテの診療開始・終了時刻（HH:MM の組）。caravan の予定から決められなければ両方空。"""
+    start, end = hhmm(target.start), hhmm(target.end)
+    return (start, end) if start and end and start <= end else ("", "")
 
 
 def when(target):
@@ -175,23 +201,22 @@ def prepare_one(browser, target, day, apply):
         summary = "（モバカルと氏名の表記が違います。患者番号で照合）" + summary
     if missing:
         summary += f"（前回の所見に{'・'.join(missing)}がありません）"
+    start, end = visit_times(target)
+    summary += f"（診療時刻 {start}〜{end}）" if start else "（caravan の予定から診療時刻を決められないため、時刻はモバカルの既定のまま）"
     body = build_body(cautions, problems)
     if not apply:
         return summary + "：作成予定", body
 
     result = browser.run("regular_create", patient=patient, date=day.isoformat(),
                          next_date=target.next_date or "", next_time=target.next_time if target.next_date else "",
-                         body=body,
-                         save_as="prepared")["status"]
+                         body=body, start_time=start, end_time=end,
+                         save_as="held")["status"]
     if result == "verified":
-        return summary + "：作成し「準備」で保存しました", None
+        return summary + "：作成し「中断」で保存しました", None
     if result == "exists":
         return "本日の定期訪問カルテはすでにあります（作成しません）", None
     if result == "login_required":
         return LOGIN_EXPIRED, None
-    if result == "held_only":
-        return ("「中断」（仮登録）までは保存しましたが「準備」にできませんでした。"
-                "モバカルでそのカルテを開き「準 備」を押してください"), None
     if result == "save_unverified":
         return "保存したか確認できません。二重に作らないよう、モバカルで確認してください", None
     return f"作成できませんでした（{result}）", None
@@ -202,7 +227,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--caravan-only", action="store_true", help="caravan だけ見て対象者と次回予定日を表示する")
-    mode.add_argument("--apply", action="store_true", help="モバカルにカルテを作成し「準備」で保存する")
+    mode.add_argument("--apply", action="store_true", help="モバカルにカルテを作成し「中断」で保存する")
+    parser.add_argument("--patient", action="append", metavar="患者番号または氏名",
+                        help="今日の定期訪問の対象者のうち、この患者だけを扱う（複数回指定可）")
     parser.add_argument("--date", type=date.fromisoformat, help="対象日 YYYY-MM-DD（既定は今日。確認用）")
     args = parser.parse_args()
     if args.apply and args.date:
@@ -215,6 +242,12 @@ def main():
     except CaravanError as exc:
         raise SystemExit(f"caravan から予定を取得できませんでした: {exc}")
     targets = regular_visits(appointments, staff_id, day, numbers)
+    if args.patient:
+        targets, missing = select_targets(targets, args.patient)
+        if missing:
+            for key in missing:
+                print(f"{day} の定期訪問の対象者に {key} はいません（担当・往診の予定は対象外です）")
+            return 1
     if not targets:
         print(f"{day} の定期訪問はありません。")
         return 0
@@ -238,7 +271,7 @@ def main():
             message, body = prepare_one(browser, target, day, args.apply)
         except BrowserUnavailable:
             message, body = "モバカルに接続できませんでした（ehr-browser の状態を確認してください）", None
-        failed |= not message.endswith(("作成予定", "「準備」で保存しました", "すでにあります（作成しません）"))
+        failed |= not message.endswith(("作成予定", "「中断」で保存しました", "すでにあります（作成しません）"))
         print(f"{target.label()}: {message}")
         if body is not None:
             print("    --- 所見に入れる内容 ---")
