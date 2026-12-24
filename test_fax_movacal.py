@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fax_documents import LAYOUT, OWNERSHIP, TRANSCRIPT, extract_records, verified_layout
-from fax_movacal import (BrowserUnavailable, EhrBrowser, MovacalQueue, patient_by_number, read_json, resolve_patient,
-                         write_json)
+from fax_movacal import (BrowserUnavailable, EhrBrowser, MovacalQueue, SessionBusy, patient_by_number,
+                         read_json, resolve_patient, write_json)
 from fax_watcher import process_fax
 
 try:
@@ -62,6 +62,21 @@ class BrowserLogTests(unittest.TestCase):
             self.assertTrue(lines[0].endswith("create: fax save stage: dialog=confirm accepted=true"))
             self.assertTrue(lines[1].endswith("create: 300秒で打ち切り"))
             self.assertEqual(browser.LOG.stat().st_mode & 0o777, 0o600)
+
+    def test_logs_error_status_and_raises_session_busy(self):
+        with tempfile.TemporaryDirectory() as root:
+            browser = EhrBrowser("ehr-browser", "https://example.invalid/", "架空クリニック")
+            browser.LOG = Path(root) / "ehr-browser.log"
+            for status, expected in (("session_busy", SessionBusy), ("runtime_error", BrowserUnavailable)):
+                result = SimpleNamespace(stdout=json.dumps({"status": status}), stderr="")
+                with patch("fax_movacal.executable", return_value="/fixture/ehr-browser"), \
+                        patch("fax_movacal.subprocess.run", return_value=result):
+                    with self.assertRaises(expected):
+                        browser.run("create", body="架空本文")
+            lines = browser.LOG.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].endswith("create: session_busy"))
+            self.assertTrue(lines[1].endswith("create: runtime_error"))
 
 
 class BrowserTransportTests(unittest.TestCase):
@@ -208,6 +223,20 @@ class QueueTests(unittest.TestCase):
         path = self.put_record()
         self.browser.run.side_effect = [
             {"status": "ok", "candidates": [PATIENT]}, {"status": "login_required"},
+            {"status": "verified"},
+        ]
+        self.queue.advance(path, read_json(path), self.notify)
+        job = read_json(path)
+        self.assertEqual(job["records"][0]["status"], "pending")
+        self.queue.advance(path, job, self.notify)
+        self.assertEqual(self.browser.run.call_args.args, ("create",))
+        self.assertEqual(read_json(path)["status"], "done")
+        self.notify.assert_not_called()
+
+    def test_session_busy_before_save_resets_to_pending_and_retries(self):
+        path = self.put_record()
+        self.browser.run.side_effect = [
+            {"status": "ok", "candidates": [PATIENT]}, SessionBusy("busy"),
             {"status": "verified"},
         ]
         self.queue.advance(path, read_json(path), self.notify)

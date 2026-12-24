@@ -35,6 +35,10 @@ class LoginRequired(BrowserUnavailable):
     """The MobaCal session needs a fresh login before anything can be retried."""
 
 
+class SessionBusy(BrowserUnavailable):
+    """The dedicated browser session lock was held before the browser was touched."""
+
+
 UNVERIFIED = {"account_unverified", "patient_unverified", "form_unverified", "unverified",
               "approval_rejected", "invalid_request"}
 
@@ -53,7 +57,13 @@ def submit_document(browser, record, persist, request):
     if not ambiguous:
         record["status"] = "attempted"
         persist()
-    result = browser.run(action, **request)["status"]
+    try:
+        result = browser.run(action, **request)["status"]
+    except SessionBusy:
+        if not ambiguous:
+            record["status"] = "pending"  # Lock contention happened before touching the browser.
+            persist()
+        raise
     if result == "verified":
         return None
     if result in TEMPORARY_BROWSER:
@@ -158,12 +168,17 @@ class EhrBrowser:
                     return answer
                 if action == "check":
                     return answer
+                self.keep_log(action, "", answer["status"])
+                if answer["status"] == "session_busy":
+                    raise SessionBusy("ehr-browser のモバカル専用セッションが使用中です。")
+        except BrowserUnavailable:
+            raise
         except subprocess.TimeoutExpired as exc:
             self.keep_log(action, exc.stderr, f"{exc.timeout}秒で打ち切り")
         except subprocess.CalledProcessError as exc:
             self.keep_log(action, exc.stderr, f"終了コード {exc.returncode}")
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            self.keep_log(action, "", type(exc).__name__)
         raise BrowserUnavailable("ehr-browser のモバカル操作が完了しませんでした。")
 
     def keep_log(self, action, stderr, outcome=""):
