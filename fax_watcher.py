@@ -2,6 +2,8 @@
 """新着FAX（PDF添付メール）を1分ごとに確認し、Markdownに文字起こしして Slack に概要を投稿する。
 
 - 初回起動時（状態ファイルがないとき）は今を起点にし、過去のメールは処理しない。
+  状態ファイルがあるときは前回の位置から続ける（止まっていた間の分もまとめて処理する）。
+  起動時に --from-now（今を起点）か --since 日時（その日時以降に受信した分から）で起点を選び直せる。
 - 処理に失敗したメールは次の周回でやり直す。同じメールが3回続けて失敗したら、
   Slack に失敗を知らせて次へ進む。
 - 設定された場合は、対象患者分を独立したキューでモバカルの文書カルテに登録する。
@@ -185,6 +187,51 @@ def process_fax(uid_key, received, pdfs, out_dir, args, config, state, state_pat
 
 # --- 周回 -----------------------------------------------------------------
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+FETCHED_DATE = re.compile(rb'\bUID (\d+)\b.*\bINTERNALDATE "([^"]+)"|\bINTERNALDATE "([^"]+)".*\bUID (\d+)\b')
+
+
+def internal_date(raw):
+    return parsedate_to_datetime(raw.decode("ascii").replace("-", " ", 2)).astimezone(JST)
+
+
+def parse_since(value):
+    """--since の値（YYYY-MM-DD か YYYY-MM-DDTHH:MM。タイムゾーンなしは日本時間）。"""
+    try:
+        since = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("--since は YYYY-MM-DD か YYYY-MM-DDTHH:MM で指定してください。") from None
+    return since if since.tzinfo else since.replace(tzinfo=JST)
+
+
+def start_uid(client, start):
+    """この UID より後を処理する、という起点。start は "now" か、受信日時の下限（datetime）。"""
+    rows = imap_data(client.uid("SEARCH", None, "ALL"), "メールを検索できませんでした。")
+    newest = max((int(u) for u in rows[0].split() if u.isdigit()), default=0)
+    if start == "now":
+        return newest
+    # IMAP の SINCE は日付単位でサーバーの時刻帯なので、1日前から探して受信日時で絞る。
+    day = start.astimezone(JST) - timedelta(days=1)
+    rows = imap_data(client.uid("SEARCH", None, "SINCE", f"{day.day:02d}-{MONTHS[day.month - 1]}-{day.year}"),
+                     "メールを検索できませんでした。")
+    candidates = sorted(int(u) for u in rows[0].split() if u.isdigit())
+    if not candidates:
+        return newest
+    fetched = imap_data(client.uid("FETCH", ",".join(map(str, candidates)), "(UID INTERNALDATE)"),
+                        "メールの受信日時を取得できませんでした。")
+    received = {}
+    for item in fetched:
+        line = item[0] if isinstance(item, tuple) else item
+        match = FETCHED_DATE.search(line or b"")
+        if match:
+            uid = int(match[1] or match[4])
+            received[uid] = internal_date(match[2] or match[3])
+    if set(received) != set(candidates):
+        raise ValueError("メールの受信日時をすべては読み取れませんでした。")
+    later = [uid for uid in candidates if received[uid] >= start]
+    return min(later) - 1 if later else newest
+
+
 def poll(args, config, movacal=None):
     state_path = args.output / "state.json"
     state = load_state(state_path)
@@ -202,13 +249,25 @@ def poll(args, config, movacal=None):
             raise ValueError("受信トレイの UIDVALIDITY を取得できませんでした。")
         mailbox_id = uid_validity[0].decode("ascii")
 
-        if state is None or state.get("uidvalidity") != mailbox_id:
-            rows = imap_data(client.uid("SEARCH", None, "ALL"), "メールを検索できませんでした。")
-            uids = [int(u) for u in rows[0].split() if u.isdigit()]
-            state = {"uidvalidity": mailbox_id, "last_uid": max(uids, default=0), "failures": {}}
+        start = getattr(args, "start", None)
+        if start is not None:
+            # 起動時に選んだ起点で読み取り位置を合わせ直す（最初の周回だけ）。
+            # 同じ受信トレイなら Slack 投稿済みの記録は残し、同じ FAX を二重に投稿しない。
+            previous = state if state and state.get("uidvalidity") == mailbox_id else {}
+            state = {**previous, "uidvalidity": mailbox_id, "last_uid": start_uid(client, start),
+                     "failures": previous.get("failures", {})}
+            write_state(state_path, state)
+            args.start = None
+            where = "今" if start == "now" else f"{start:%Y-%m-%d %H:%M} 以降に受信した分"
+            log(f"読み取り位置を{where}に合わせました（UID {state['last_uid']} より後を処理します）。")
+        elif state is None or state.get("uidvalidity") != mailbox_id:
+            state = {"uidvalidity": mailbox_id, "last_uid": start_uid(client, "now"), "failures": {}}
             write_state(state_path, state)
             log(f"監視を開始しました（UID {state['last_uid']} より後の新着を処理します）。")
             return
+        elif not getattr(args, "resume_logged", True):
+            args.resume_logged = True
+            log(f"前回の位置から続けます（UID {state['last_uid']} より後を処理します）。")
 
         last_uid = int(state["last_uid"])
         rows = imap_data(client.uid("SEARCH", None, "UID", f"{last_uid + 1}:*"),
@@ -225,7 +284,7 @@ def poll(args, config, movacal=None):
             match = INTERNAL_DATE.search(fetched[0])
             if match is None:
                 raise ValueError("メールの受信日時を読み取れませんでした。")
-            received = parsedate_to_datetime(match[1].decode("ascii").replace("-", " ", 2)).astimezone(JST)
+            received = internal_date(match[1])
 
             pdfs = extract_pdfs(fetched[1])
             if not pdfs:
@@ -298,10 +357,21 @@ def main():
                         help="IMAP 認証ファイル（既定値はスクリプトと同じ場所の info.txt）")
     parser.add_argument("--output", type=Path, default=BASE_DIR / "fax",
                         help="PDF・Markdown・状態ファイルの保存先（既定値 ./fax）")
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument("--from-now", action="store_true",
+                       help="今を起点にし、これから届く分だけ処理する（止まっていた間の分は処理しない）")
+    start.add_argument("--since", metavar="日時",
+                       help="この日時以降に受信した分から処理する（YYYY-MM-DD か YYYY-MM-DDTHH:MM、日本時間）")
     parser.add_argument("--llm", choices=("codex", "agy"),
                         help="文字起こし・要約に使う CLI（省略時は FAX_LLM、さらに省略時は codex = ChatGPT のプラン）")
     args = parser.parse_args()
     args.output = args.output.resolve()
+    try:
+        args.start = "now" if args.from_now else parse_since(args.since) if args.since else None
+    except ValueError as exc:
+        parser.error(str(exc))
+    # 起点を指定しないときは前回の位置から続ける（その旨を最初の周回で1回だけ表示する）。
+    args.resume_logged = args.start is not None
     if args.interval <= 0:
         parser.error("--interval には正の秒数を指定してください。")
     try:
