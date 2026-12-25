@@ -12,10 +12,10 @@ import uuid
 
 from capture_destinations import (ConfigError, Destinations, add_category, folder_choice, parse, render,
                                   template_values)
-from capture_handlers import NeedsReview, Retry, movacal, movacal_box, reference
+from capture_handlers import NeedsReview, Retry, find_patient, movacal, movacal_box, reference
 from capture_relocate import plan
 from capture_server import accept, make_handler, peer_allowed, Rejected, TailscaleAuthorizer, watch
-from capture_slack import NEW_FOLDER, blocks, register, submitted_edits
+from capture_slack import NEW_FOLDER, blocks, edit_view, register, submitted_edits
 from capture_store import Store
 from capture_triage import MOVACAL_MAX_SIDE, PatientDirectory, normalized, rank_patients, rotated, to_png
 from capture_worker import Worker
@@ -403,8 +403,68 @@ class MovacalTests(Fixture):
         self.store.update(self.capture_id, lambda j: (j.pop("movacal"), j["proposal"].update(
             patient=None, patient_name="架空花子")))
         browser.run.return_value = {"status": "ok", "candidates": [PATIENT, dict(PATIENT, id="33")]}
-        with self.assertRaises(NeedsReview):
+        with self.assertRaisesRegex(NeedsReview, "同姓同名の候補が複数"):
             self.run_handler(browser)
+
+    def test_find_patient_resolves_exact_kana_via_caravan_and_rejects_ambiguity(self):
+        other = {"id": "33", "name": "架空 華子", "birth_date": "1955-05-05", "patient_number": "654321"}
+
+        class Caravan:
+            patients = [{"id": "u1", "name": "架空 花子", "kana": "かくう はなこ", "number": "123456"}]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def list_patients(self):
+                return {"data": {"patients": self.patients}}
+
+            def list_appointments(self, start, end):
+                return {"data": {"appointments": []}}
+
+        def search_side_effect(action, **kwargs):
+            if kwargs["name"] == "123456":
+                return {"status": "ok", "candidates": [PATIENT]}
+            if kwargs["name"] == "654321":
+                return {"status": "ok", "candidates": [other]}
+            return {"status": "ok", "candidates": []}
+
+        browser = Mock(run=Mock(side_effect=search_side_effect))
+        directory = PatientDirectory(Caravan, browser)
+        decision = {"patient_name": "カクウ ハナコ", "patient_birth_date": "", "document_date": "2026-12-15"}
+        self.assertEqual(find_patient(browser, decision, directory), PATIENT)
+
+        # Ambiguous kana in Caravan needs birth_date.
+        Caravan.patients = [
+            {"id": "u1", "name": "架空 花子", "kana": "かくう はなこ", "number": "123456"},
+            {"id": "u2", "name": "架空 華子", "kana": "かくう はなこ", "number": "654321"},
+        ]
+        directory.cached = None
+        with self.assertRaisesRegex(NeedsReview, "漢字のフルネーム"):
+            find_patient(browser, decision, directory)
+        self.assertEqual(
+            find_patient(browser, dict(decision, patient_birth_date="1940-03-11"), directory),
+            PATIENT,
+        )
+
+        # Another plausible candidate returned by MobaCal itself (e.g. outpatient) blocks Caravan override.
+        Caravan.patients = [{"id": "u1", "name": "架空 花子", "kana": "かくう はなこ", "number": "123456"}]
+        directory.cached = None
+
+        def with_outpatient(action, **kwargs):
+            if kwargs["name"] == "123456":
+                return {"status": "ok", "candidates": [PATIENT]}
+            return {"status": "ok", "candidates": [PATIENT, other]}
+
+        browser.run.side_effect = with_outpatient
+        with self.assertRaises(NeedsReview):
+            find_patient(browser, decision, directory)
+        self.assertEqual(
+            find_patient(browser, dict(decision, patient_birth_date="1940-03-11"), directory),
+            PATIENT,
+        )
 
 
 class MovacalBoxTests(Fixture):
@@ -510,6 +570,46 @@ class SlackTests(Fixture):
         self.press("destination", selected_option={"value": "accounting"})
         edits = self.store.read(self.capture_id)["edits"]
         self.assertEqual((edits["destination"], edits["category"]), ("accounting", "未払い"))
+
+    def test_switching_between_patient_destinations_keeps_patient_selection(self):
+        self.store.update(self.capture_id, lambda j: j["proposal"].update(
+            destination="box", category="検査結果", patient_name="カクウ ハナコ"))
+        self.press("destination", selected_option={"value": "karte"})
+        edits = self.store.read(self.capture_id)["edits"]
+        self.assertNotIn("patient_choice", edits)
+        self.press("approve")
+        job = self.store.read(self.capture_id)
+        self.assertEqual(job["edits"]["patient"], PATIENT)
+        self.assertEqual(job["edits"]["patient_name"], "架空 花子")
+
+    def test_switching_via_non_patient_destination_restores_default_patient(self):
+        self.press("destination", selected_option={"value": "accounting"})
+        self.press("destination", selected_option={"value": "box"})
+        self.press("approve")
+        job = self.store.read(self.capture_id)
+        self.assertEqual(job["edits"]["patient"], PATIENT)
+
+    def test_edit_modal_keeps_selected_patient_when_only_other_fields_change(self):
+        self.store.update(self.capture_id, lambda j: j["proposal"].update(patient_name="カクウ ハナコ"))
+        job = self.store.read(self.capture_id)
+        view = edit_view(job, self.destinations.get()[0])
+        initial_name = next(b["element"]["initial_value"] for b in view["blocks"] if b["block_id"] == "patient_name")
+        self.assertEqual(initial_name, "架空 花子")
+        submitted = {"state": {"values": {
+            "document_date": {"value": {"type": "datepicker", "selected_date": "2026-12-10"}},
+            "patient_name": {"value": {"type": "plain_text_input", "value": "架空 花子"}},
+            "patient_birth_date": {"value": {"type": "plain_text_input", "value": ""}},
+            "rotations": {"value": {"type": "plain_text_input", "value": "90"}},
+        }}}
+        edits, errors = submitted_edits(submitted, job)
+        self.assertEqual(errors, {})
+        self.assertEqual(edits, {"rotations": [90]})
+
+        submitted["state"]["values"]["patient_birth_date"]["value"]["value"] = "1940-03-11"
+        edits, errors = submitted_edits(submitted, job)
+        self.assertEqual(errors, {})
+        self.assertEqual(edits["patient_name"], "架空 花子")
+        self.assertIsNone(edits["patient"])
 
     def test_new_folder_from_slack(self):
         options = lambda: [o["value"] for b in blocks(self.store.read(self.capture_id), self.destinations.get()[0])[0]

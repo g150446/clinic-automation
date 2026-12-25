@@ -54,6 +54,14 @@ def patient_label(candidate):
     return f"{candidate['name']}（{'・'.join(filter(None, extra))}）"
 
 
+def selected_candidate(decision):
+    candidates = decision.get("patients") or []
+    chosen = decision.get("patient_choice", 0)
+    if isinstance(chosen, int) and 0 <= chosen < len(candidates):
+        return candidates[chosen]
+    return None
+
+
 def blocks(job, destinations):
     decision = decided(job)
     destination = destinations.get(decision["destination"])
@@ -70,11 +78,13 @@ def blocks(job, destinations):
     if decision.get("document_date"):
         details.append(f"*日付* {decision['document_date']}")
     if destination and destination["handler"] in PATIENT_HANDLERS:
-        patient = decision.get("patient")
+        candidate = selected_candidate(decision)
+        patient = decision.get("patient") or (candidate.get("movacal") if candidate else None)
+        patient_name = (candidate["name"] if candidate else "") or decision.get("patient_name")
         if patient:
             details.append(f"*患者* {patient['name']}（{patient.get('birth_date', '')} No.{patient.get('patient_number', '')}）")
-        elif decision.get("patient_name"):
-            details.append(f"*患者* {decision['patient_name']}（承認時にモバカルで照合）")
+        elif patient_name:
+            details.append(f"*患者* {patient_name}（承認時にモバカルで照合）")
         else:
             details.append("*患者* 未定（選ぶか「修正」で入力）")
     elif destination:
@@ -269,14 +279,21 @@ def parse_rotations(text, count):
     return angles + [0] * (count - len(angles))
 
 
+def modal_initial(decision, key, kind):
+    if key == "patient_name":
+        candidate = selected_candidate(decision)
+        if candidate:
+            return candidate["name"]
+    value = decision.get(key, "") or ""
+    return rotations_text(value) if kind == "rotations" else value
+
+
 def edit_view(job, destinations):
     decision = decided(job)
     handler = destinations[decision["destination"]]["handler"]
     inputs = []
     for key, label, kind in modal_fields(handler, decision):
-        value = decision.get(key, "") or ""
-        if kind == "rotations":
-            value = rotations_text(value)
+        value = modal_initial(decision, key, kind)
         if kind == "date":
             element = {"type": "datepicker", "action_id": "value"}
             if value:
@@ -341,9 +358,13 @@ def submitted_edits(view, job):
             elif angles != (decision.get("rotations") or [0] * count):
                 edits[key] = angles
             continue
-        if value != (decision.get(key) or ""):
+        initial = modal_initial(decision, key, "text")
+        if value != initial:
             edits[key] = value
     if "patient_name" in edits or "patient_birth_date" in edits:
+        candidate = selected_candidate(decision)
+        if "patient_name" not in edits and candidate:
+            edits["patient_name"] = candidate["name"]
         edits.update(patient=None, patient_choice=None)
     return edits, errors
 
@@ -386,12 +407,20 @@ def register(app, store, destinations, directory, approvers, wake, notifier):
 
         def update(job):
             decision = decided(job)
+            previous = current.get(decision["destination"])
+            was_patient = bool(previous and previous["handler"] in PATIENT_HANDLERS)
             job["edits"].update(destination=target["id"], category=next(iter(target["categories"])),
-                                patient=None, patient_choice=None, new_folder="")
-            if target["handler"] in PATIENT_HANDLERS and not decision.get("patients") and directory:
-                job["edits"]["patients"] = directory.candidates(
-                    decision.get("patient_name", ""), decision["document_date"],
-                    decision.get("patient_birth_date", ""))
+                                new_folder="")
+            if target["handler"] in PATIENT_HANDLERS:
+                if not was_patient:
+                    job["edits"].pop("patient", None)
+                    job["edits"].pop("patient_choice", None)
+                if not decision.get("patients") and directory:
+                    job["edits"]["patients"] = directory.candidates(
+                        decision.get("patient_name", ""), decision["document_date"],
+                        decision.get("patient_birth_date", ""))
+            else:
+                job["edits"].update(patient=None, patient_choice=None)
         change(capture_id, update)
 
     @app.action("category")
