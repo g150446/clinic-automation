@@ -4,11 +4,13 @@ Every handler is safe to run again: finished steps are recorded on the job befor
 A handler returns a short Japanese result for the Slack thread, or raises Retry to try later.
 """
 
+from datetime import date
 from hashlib import sha256
 import shutil
 
 from capture_destinations import render, template_values, unique
-from capture_triage import MOVACAL_MAX_SIDE, rotation_for, save_rotated_jpeg, to_jpeg, to_png
+from capture_triage import MOVACAL_MAX_SIDE, katakana, rotation_for, save_rotated_jpeg, to_jpeg, to_png
+from fax_documents import name_key
 from fax_movacal import (TEMPORARY_BROWSER, BrowserUnavailable, LoginRequired, resolve_patient,
                          submit_document)
 
@@ -91,7 +93,51 @@ def chart_body(job, decision, ref):
     return "\n".join(header) + "\n\n" + decision.get("transcript", "").strip()
 
 
-def find_patient(browser, decision):
+def resolve_caravan_patient(directory, name, birth_date, day, movacal_candidates):
+    """Resolve an exact full-name or kana match via Open Caravan when MobaCal name search did not."""
+    if directory is None:
+        return None
+    key = katakana(name)
+    if not key:
+        return None
+    try:
+        patients, _ = directory.caravan_data(day)
+    except Exception:
+        return None
+    caravan_matches = [
+        patient for patient in patients
+        if key in {katakana(patient.get("name", "")), katakana(patient.get("kana", ""))}
+    ]
+    if not caravan_matches:
+        return None
+    resolved = {}
+    for patient in caravan_matches:
+        movacal = directory.movacal(patient.get("name", ""), birth_date, patient.get("number") or "")
+        if movacal is None:
+            return None
+        if movacal["id"] in resolved and resolved[movacal["id"]] != movacal:
+            return None
+        resolved[movacal["id"]] = movacal
+    if birth_date:
+        matches = [c for c in resolved.values() if c.get("birth_date") == birth_date]
+        if len(matches) != 1:
+            return None
+        if any(c != matches[0] and c.get("birth_date") in ("", birth_date) for c in resolved.values()):
+            return None
+        chosen = matches[0]
+    else:
+        if len(resolved) != 1:
+            return None
+        chosen = next(iter(resolved.values()))
+    # Never override when MobaCal's own search returned another plausible candidate (e.g. an outpatient).
+    for other in movacal_candidates:
+        if other.get("id") != chosen["id"]:
+            if not birth_date or other.get("birth_date") in ("", birth_date):
+                return None
+    return chosen
+
+
+def find_patient(browser, decision, directory=None):
     name = decision.get("patient_name", "").strip()
     if not name:
         raise NeedsReview("患者が決まっていません。患者を選ぶか、「修正」で患者のフルネームを入れてください。")
@@ -100,11 +146,23 @@ def find_patient(browser, decision):
     except BrowserUnavailable:
         raise Retry("モバカルの患者検索が完了しませんでした") from None
     if search["status"] in TEMPORARY_BROWSER:
-        raise Retry("モバカルのログインが切れています（`ehr-browser mobacal login`）")
-    identity = {"name": name, "birth_date": decision.get("patient_birth_date", ""), "patient_number": ""}
-    patient = resolve_patient(identity, search.get("candidates", [])) if search["status"] == "ok" else None
+        raise Retry(LOGIN)
+    birth_date = decision.get("patient_birth_date", "")
+    candidates = search.get("candidates", []) if search["status"] == "ok" else []
+    identity = {"name": name, "birth_date": birth_date, "patient_number": ""}
+    patient = resolve_patient(identity, candidates) if search["status"] == "ok" else None
+    if patient is None and search["status"] == "ok":
+        day = decision.get("document_date") or date.today().isoformat()
+        patient = resolve_caravan_patient(directory, name, birth_date, day, candidates)
     if patient is None:
-        raise NeedsReview(f"モバカルで「{name}」さんを1人に決められません。「修正」でフルネームか生年月日を入れてください。")
+        exact_ids = {c.get("id") for c in candidates if name_key(c.get("name", "")) == name_key(name)}
+        if len(exact_ids) > 1:
+            raise NeedsReview(
+                f"モバカルで「{name}」さんに同姓同名の候補が複数あります。"
+                "患者プルダウンから選ぶか、「修正」で生年月日を入れてください。")
+        raise NeedsReview(
+            f"モバカルで「{name}」さんと一致する患者を1人に決められません。"
+            "患者プルダウンから選ぶか、「修正」で漢字のフルネーム（同姓同名なら生年月日も）を入れてください。")
     return patient
 
 
@@ -117,7 +175,7 @@ def movacal(store, job, destination, services):
     if record["status"] == "done":
         return record["message"]
     if "patient" not in record:
-        patient = decision.get("patient") or find_patient(browser, decision)
+        patient = decision.get("patient") or find_patient(browser, decision, services.get("directory"))
         record["patient"] = patient
         store.write(job)
 
@@ -182,7 +240,7 @@ def movacal_box(store, job, destination, services):
     if record["status"] == "done":
         return record["message"]
     if "patient" not in record:
-        record["patient"] = decision.get("patient") or find_patient(browser, decision)
+        record["patient"] = decision.get("patient") or find_patient(browser, decision, services.get("directory"))
         store.write(job)
 
     ref = record["reference"]
