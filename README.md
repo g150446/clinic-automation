@@ -63,12 +63,17 @@ python3 read_pdf_with_llm.py path/to/file.pdf [--llm codex|agy]
 3. 文字起こしを LLM で要約し、Slack の #FAX チャンネルに投稿
 
 - 初めて起動したときは、その時点を起点にします（過去のメールは処理しません）。読み取り位置は `fax/state.json` に保存します。
+- 2回目以降は、既定では前回の位置から続けます（止まっていた間に届いた分もまとめて処理します）。起動時に起点を選び直せます。
+  - `--from-now`: 今を起点にし、これから届く分だけを処理します（止まっていた間の分は処理しません）。
+  - `--since 2026-12-24` / `--since 2026-12-24T18:00`: その日時（日本時間）以降に受信した分から処理します。前回の位置より前を指定しても、Slack に投稿済みの添付は二度投稿しません。
+  - 起点を選び直すのは起動した最初の周回だけです。launchd に登録するときはこのオプションを付けず、起点を選び直したいときだけ手で1回 `--once` と一緒に実行してください（例: `python3 fax_watcher.py --from-now --once`）。
 - メールは既読にしません（読み取り専用で開きます）。
 - 処理に失敗したメールは次の周回でやり直します。同じメールが3回続けて失敗したら、#FAX に失敗を知らせて次へ進みます。
 
 ```sh
 cp .env.example .env   # SLACK_BOT_TOKEN / SLACK_CHANNEL_ID を記入し、codex（または agy）にログイン
 python3 fax_watcher.py --once   # 1回だけ確認
+python3 fax_watcher.py --from-now --once   # 読み取り位置を今に合わせて1回だけ確認
 python3 fax_watcher.py          # 常駐（Ctrl+C で終了）
 ```
 
