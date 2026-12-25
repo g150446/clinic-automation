@@ -28,7 +28,8 @@ from urllib.request import Request, urlopen
 
 from fetch_lolipop_mail import HOST, PORT, imap_data, pdf_filename, read_credentials, save_file
 from fax_movacal import MovacalQueue
-from read_pdf_with_gemini import DEFAULT_MODEL, chat, transcribe
+from capture_llm import fax_from_env
+from read_pdf_with_llm import summarize, transcribe
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -130,11 +131,11 @@ def extract_pdfs(message):
     return pdfs
 
 
-def transcribe_to_markdown(pdf_path, received, model, api_key):
+def transcribe_to_markdown(pdf_path, received, llm):
     md_path = pdf_path.with_suffix(".md")
     if md_path.exists():  # やり直しのときは文字起こしを再利用する
         return md_path, md_path.read_text(encoding="utf-8")
-    body = transcribe(pdf_path, model, api_key)
+    body = transcribe(pdf_path, llm)
     content = (
         f"# FAX {received:%Y-%m-%d %H:%M} 受信\n\n"
         f"- 元ファイル: {pdf_path.name}\n\n"
@@ -156,18 +157,9 @@ def process_fax(uid_key, received, pdfs, out_dir, args, config, state, state_pat
         if part_number in posted:
             posts.append((part_number, pdf_path, None))
             continue
-        md_path, markdown = transcribe_to_markdown(
-            pdf_path, received, args.model, config["OPENROUTER_API_KEY"])
+        md_path, markdown = transcribe_to_markdown(pdf_path, received, config["llm"])
         log(f"文字起こし保存: {md_path.relative_to(BASE_DIR) if md_path.is_relative_to(BASE_DIR) else md_path}")
-        summary = chat(
-            [
-                {"role": "system", "content": SUMMARY_PROMPT},
-                {"role": "user", "content": markdown},
-            ],
-            args.summary_model,
-            config["OPENROUTER_API_KEY"],
-            timeout=120,
-        ).strip()
+        summary = summarize(markdown, config["llm"], SUMMARY_PROMPT).strip()
         pages = len(re.findall(r"^## ページ", markdown, flags=re.MULTILINE))
         page_note = f"・{pages}ページ" if pages else ""
         shown = md_path.relative_to(BASE_DIR) if md_path.is_relative_to(BASE_DIR) else md_path
@@ -306,8 +298,8 @@ def main():
                         help="IMAP 認証ファイル（既定値はスクリプトと同じ場所の info.txt）")
     parser.add_argument("--output", type=Path, default=BASE_DIR / "fax",
                         help="PDF・Markdown・状態ファイルの保存先（既定値 ./fax）")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="文字起こしのモデルID（既定値 %(default)s）")
-    parser.add_argument("--summary-model", default=DEFAULT_MODEL, help="要約のモデルID（既定値 %(default)s）")
+    parser.add_argument("--llm", choices=("codex", "agy"),
+                        help="文字起こし・要約に使う CLI（省略時は FAX_LLM、さらに省略時は codex = ChatGPT のプラン）")
     args = parser.parse_args()
     args.output = args.output.resolve()
     if args.interval <= 0:
@@ -326,8 +318,12 @@ def main():
             return 1
         movacal = None
 
-    config = {name: required_env(name)
-              for name in ("OPENROUTER_API_KEY", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID")}
+    config = {name: required_env(name) for name in ("SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID")}
+    try:
+        config["llm"] = fax_from_env(args.llm)
+    except ValueError as exc:
+        log(str(exc))
+        return 1
     args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (args.output / ".watcher.lock").open("a") as lock:
         try:

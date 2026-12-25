@@ -1,8 +1,10 @@
 """Image + text → JSON extraction through a swappable, subscription-backed local CLI.
 
-CAPTURE_LLM=codex (default): the Codex app-server, signed in with a ChatGPT plan.
-CAPTURE_LLM=agy: Antigravity CLI headless mode, signed in with Google AI Pro. Use it only after
-checking with a sample image that headless runs really read the image (see README).
+No API keys or pay-per-use services (OpenRouter and the like): only these signed-in CLIs.
+CAPTURE_LLM / FAX_LLM=codex (default): the Codex app-server, signed in with a ChatGPT plan.
+CAPTURE_LLM / FAX_LLM=agy: Antigravity CLI headless mode, signed in with Google AI Pro. Use it only
+after checking with a sample image that headless runs really read the image (see README).
+CAPTURE_LLM chooses for phone captures, FAX_LLM for FAX transcripts and summaries.
 """
 
 import json
@@ -33,10 +35,10 @@ class CodexLLM:
         self.path = path
         self.model = model
 
-    def extract(self, prompt, images, schema):
+    def extract(self, prompt, images, schema, timeout=240):
         try:
             with Codex(executable("codex", self.path), self.model) as codex:
-                return codex.extract(prompt, images, schema)
+                return codex.extract(prompt, images, schema, timeout=timeout)
         except (CodexUnavailable, ValueError) as exc:
             raise LLMUnavailable(f"Codex: {exc}") from None
 
@@ -49,7 +51,7 @@ class AgyLLM:
         self.model = model
         self.timeout = timeout
 
-    def extract(self, prompt, images, schema):
+    def extract(self, prompt, images, schema, timeout=None):
         try:
             binary = executable("agy", self.path)
         except ValueError as exc:
@@ -72,7 +74,7 @@ class AgyLLM:
             try:
                 result = subprocess.run(command, cwd=work, env=env, text=True, encoding="utf-8",
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        timeout=self.timeout)
+                                        timeout=timeout or self.timeout)
             except (OSError, subprocess.SubprocessError):
                 raise LLMUnavailable("agy の実行が完了しませんでした。") from None
         if "authentication required" in result.stderr.lower():
@@ -96,3 +98,13 @@ def from_env(choice=None):
     if choice == "agy":
         return AgyLLM(os.environ.get("AGY_PATH"), os.environ.get("CAPTURE_AGY_MODEL") or None)
     raise ValueError(f"CAPTURE_LLM は codex か agy です（{choice!r}）。")
+
+
+def fax_from_env(choice=None):
+    """The subscription CLI for FAX transcripts and summaries (FAX_LLM, default codex)."""
+    choice = (choice or os.environ.get("FAX_LLM") or "codex").strip()
+    if choice == "codex":
+        return CodexLLM(os.environ.get("CODEX_PATH"), os.environ.get("FAX_CODEX_MODEL") or None)
+    if choice == "agy":
+        return AgyLLM(os.environ.get("AGY_PATH"), os.environ.get("FAX_AGY_MODEL") or None)
+    raise ValueError(f"FAX_LLM は codex か agy です（{choice!r}）。")

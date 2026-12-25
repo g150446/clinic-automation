@@ -26,7 +26,7 @@ python3 fetch_recent_fax.py --days 14   # 期間を変える
 
 ## transcribe_fax.py（FAX の PDF を Markdown に文字起こし）
 
-`mail/` の下にある PDF のうち、同名の `.md` がまだないものを OpenRouter のモデルで文字起こしし、PDF の隣に `.md` として保存します。`.env` の `OPENROUTER_API_KEY` を使います。Slack 通知・モバカル登録はしません。
+`mail/` の下にある PDF のうち、同名の `.md` がまだないものを文字起こしし、PDF の隣に `.md` として保存します。文字起こしには ChatGPT か Antigravity のサブスクリプションを使います（下の「LLM（サブスクリプションのみ）」）。Slack 通知・モバカル登録はしません。
 
 ```sh
 python3 transcribe_fax.py --dry-run        # 変換対象を表示するだけ
@@ -37,21 +37,29 @@ python3 transcribe_fax.py path/to/a.pdf    # 指定した PDF だけ（--force �
 
 出力は fax_watcher の `.md` と同じ見出し形式（`# FAX YYYY-MM-DD 受信`、ページごとに `## ページ N`）です。表は Markdown の表で、結合セルがある表だけ HTML の `<table>`（`rowspan`/`colspan`）で書きます。チェックボックスは ☑/□ で表します。1件失敗しても残りを続け、失敗があれば終了コード 1 を返します。
 
-## read_pdf_with_gemini.py
+## read_pdf_with_llm.py
 
-OpenRouter 経由のモデルで PDF を全文文字起こしし、標準出力に出力します。
+PDF を全文文字起こしし、標準出力に出力します（各ページを画像にして LLM に渡します）。
 
 ```sh
-export OPENROUTER_API_KEY=...
-python3 read_pdf_with_gemini.py path/to/file.pdf [--model MODEL_ID]
+python3 read_pdf_with_llm.py path/to/file.pdf [--llm codex|agy]
 ```
+
+### LLM（サブスクリプションのみ）
+
+このリポジトリでは OpenRouter など API キーで従量課金されるサービスは使いません。LLM は、この Mac でログインした次の CLI だけを使います（`capture_llm.py`）。
+
+- `codex`（既定）: Codex CLI。ChatGPT のプランでログインします。読み取り専用で動かし、ツール操作があれば中止します。
+- `agy`: Antigravity CLI（Google AI Pro でログイン）のヘッドレス実行（`agy -p`）。画像を読めることをサンプルで確認してから使ってください。
+
+受信した FAX の読み取り（`fax_watcher.py` の文字起こし・要約、モバカル登録用の抽出、`register_fax_movacal.py`・`transcribe_fax.py`・`read_pdf_with_llm.py`）は `.env` の `FAX_LLM`（既定は `codex`。`agy` も選べます）で、撮影した書類の振り分けは `CAPTURE_LLM` で選びます。モデルは `FAX_CODEX_MODEL`・`FAX_AGY_MODEL`（省略時は各 CLI の既定）。画像化に PyMuPDF（`python3 -m pip install PyMuPDF`）が必要です。
 
 ## fax_watcher.py（FAX 監視の常駐スクリプト）
 
 1分ごとに受信トレイを確認し、PDF が添付された新着メール（FAX）を見つけたら次を行います。
 
 1. PDF を `fax/YYYY-MM-DD/` に保存
-2. LLM（OpenRouter）で全文を文字起こしし、同じ名前の `.md` に保存
+2. LLM（ChatGPT か Antigravity のサブスクリプション。`FAX_LLM`）で全文を文字起こしし、同じ名前の `.md` に保存
 3. 文字起こしを LLM で要約し、Slack の #FAX チャンネルに投稿
 
 - 初めて起動したときは、その時点を起点にします（過去のメールは処理しません）。読み取り位置は `fax/state.json` に保存します。
@@ -59,7 +67,7 @@ python3 read_pdf_with_gemini.py path/to/file.pdf [--model MODEL_ID]
 - 処理に失敗したメールは次の周回でやり直します。同じメールが3回続けて失敗したら、#FAX に失敗を知らせて次へ進みます。
 
 ```sh
-cp .env.example .env   # OPENROUTER_API_KEY / SLACK_BOT_TOKEN / SLACK_CHANNEL_ID を記入
+cp .env.example .env   # SLACK_BOT_TOKEN / SLACK_CHANNEL_ID を記入し、codex（または agy）にログイン
 python3 fax_watcher.py --once   # 1回だけ確認
 python3 fax_watcher.py          # 常駐（Ctrl+C で終了）
 ```
@@ -97,7 +105,7 @@ FAXから患者を照合できたときは、日本時間の受信日で「文�
 
 1. [agent-browser と Chromium](https://agent-browser.dev/installation) をローカルに用意します。`cargo build --release --locked --manifest-path ../ehr-browser/Cargo.toml` で `ehr-browser` をビルドし、モバカル画面に表示される医院名と実行ファイルの絶対パスを `.env` に設定します。`agent-browser` が常駐時の `PATH` にない場合は `EHR_AGENT_BROWSER_PATH` も指定します。
 2. FAX botと同じmacOSユーザーで `ehr-browser mobacal login` を実行し、専用ブラウザのウィンドウで手動ログインしてからターミナルで Enter を押します。ログインは自動にもできます。Mac のキーチェーンに、サービス名 `ehr-browser.mobacal`・アカウントにモバカルのログインID・パスワードにモバカルのパスワード、の項目を1つ作り、`ehr-browser mobacal login --clinic 医院名` を一度手で実行してキーチェーンの確認で「常に許可」を選びます（ehr-browser を作り直したあとも同じ）。以後はログイン画面が出たら ehr-browser が自分でログインします。ログインを拒否されたときは自動ログインを止めるので、キーチェーンの項目を直してから同じコマンドを実行し直してください。実行ファイルのパスを `.env` で指定した場合は、手動実行時も同じ実行ファイルと環境変数を使います。`FAX_MOVACAL_URL` を変更した場合は `login --url` に同じURLを指定します。ログインの失効時や専用ブラウザの終了後は、同じコマンドで再ログインします。
-3. 同じユーザーで Codex CLI にログインし、常駐に使うPythonに `python3 -m pip install PyMuPDF` で画像化の依存関係を入れます。既存のSlack通知には従来どおりOpenRouterを使います。カルテ登録用の画像と全文の抽出にはCodexを使います。
+3. 同じユーザーで Codex CLI にログインし、常駐に使うPythonに `python3 -m pip install PyMuPDF` で画像化の依存関係を入れます。Slack 通知用の文字起こし・要約も、カルテ登録用の画像と全文の抽出も、`FAX_LLM` で選んだ CLI（既定は Codex = ChatGPT のプラン）を使います。
 4. 既存サービスを再起動する前に `FAX_MOVACAL_FROM` に今後の開始日時を設定し、常駐と同じPythonで `python3 fax_watcher.py --movacal-check` を実行します。このコマンドは受信、Slack投稿、カルテ保存をせず、Codexの認証とモバカルのログインを確認します。許可済みのテスト用カルテでフォーム入力・画像添付・保存後の再表示まで検証してから、常駐を切り替えます。
 
 `FAX_MOVACAL_FROM` が空ならモバカル登録は無効です。設定時刻より前のFAXは、モバカルへ遡及登録しません。カルテ登録の進捗は `fax/movacal/` に保存します。登録先・切り出し範囲・保存結果を確認できない場合は、既存の `#FAX` に受信日時と登録識別子を通知します。保存操作中に接続が途切れた場合は次の周回で既存記録を確認し、確認できないときは通知して保留します。
@@ -162,6 +170,25 @@ launchctl bootout gui/$(id -u)/jp.clinic.visit-karte-check        # 停止
 ```
 
 Mac がスリープしている間（ふたを閉じたときなど）は起動も確認も止まり、復帰後に遅れて行います。時刻どおりに確認するには、電源につないでスリープさせないでください。node を入れ直してフォルダーが変わったら、登録し直してください。
+
+
+## prescription_fax.py（当日の処方せんを前回と同じ薬局へ FAX）
+
+今日の訪問予定の患者を1人だけ指定し、モバカルの医事文書タブにある当日の処方せんを、前回 FAX した処方せんと同じ薬局へ FAX します。
+
+```bash
+python3 prescription_fax.py --patient 123456          # 送信前の画面で止める（送らない）
+python3 prescription_fax.py --patient 123456 --send   # 送信まで行う
+python3 prescription_fax.py --patient 123456 --resend --send   # FAX 済みの処方せんをもう一度送る
+```
+
+- 患者は caravan の今日の予定（担当が `CARAVAN_STAFF_ID`）から、患者番号か氏名で1人を選びます。今日の予定にいない患者は扱いません。
+- 送信先は、当日より前で最新の、FAX送信履歴がある処方せん（直近10件まで）の履歴の最新行の送信先です（窓口で渡した処方せんは履歴がないので飛ばします）。FAX 画面の送信先一覧に同じ名前の【薬局】がちょうど1件あるときだけ選びます。
+- 当日の処方せんがない・2件以上ある・すでに FAX 済み、前回の送信先が分からない、などのときは送信画面を開く前に止まります。
+- `--send` を付けないときは、専用ブラウザに送信先を入れた送信前の画面を出して終わります（送りません）。`--send` のときは続けて送信し、FAX送信履歴にその薬局の行が増えたことを確認します。確認の入力は求めないので、Claude Code などから実行できます。
+- `--resend` を付けると、当日の処方せんがすでに FAX 済みでも止まらず、それまでの送信履歴（日時・宛先）を表示して送信前の画面まで進めます。送信の直前に履歴が準備したときから増えていないことを確かめ、送信後はその薬局への当日の行が1行増えたことを確かめます。
+- 送信の直前に、画面が準備したときと同じ（同じ文書・送信先・FAX 番号のまま開いている）かを確かめ、FAX 監視などが同じセッションを使って画面が変わっていたら送りません。
+- ehr-browser の `prescription_fax_prepare`・`prescription_fax_send` 操作を使うため、ehr-browser を作り直す必要があります。
 
 ## movacal_new_patients.py（モバカルの新しい患者を Open Caravan の取込 CSV にする）
 

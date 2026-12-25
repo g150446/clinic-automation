@@ -1,4 +1,4 @@
-"""transcribe_fax のテスト。OpenRouter には接続せず、transcribe を差し替える。"""
+"""transcribe_fax のテスト。Codex・agy は起動せず、transcribe を差し替える。"""
 
 from datetime import date
 import io
@@ -30,10 +30,10 @@ class TranscribeFaxTest(unittest.TestCase):
         return path
 
     def run_main(self, *argv, transcribe=None):
-        transcribe = transcribe or (lambda pdf, model, key, prompt: "```markdown\n## ページ 1\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```")
+        transcribe = transcribe or (lambda pdf, llm, prompt: "```markdown\n## ページ 1\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```")
         out = io.StringIO()
         with patch.object(transcribe_fax, "transcribe", side_effect=transcribe) as mock, \
-             patch.dict("os.environ", {"OPENROUTER_API_KEY": "test"}), \
+             patch.object(transcribe_fax, "fax_from_env", return_value="llm"), \
              redirect_stdout(out), redirect_stderr(io.StringIO()):
             code = transcribe_fax.main(["--dir", str(self.mail), *argv])
         return code, mock, out.getvalue()
@@ -57,9 +57,9 @@ class TranscribeFaxTest(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock.call_args_list], [self.new])
 
     def test_failure_continues_and_returns_1(self):
-        def flaky(pdf, model, key, prompt):
+        def flaky(pdf, llm, prompt):
             if pdf == self.old:
-                raise ValueError("OpenRouterとの通信に失敗しました。")
+                raise ValueError("Codex: Codex のログインを確認してください。")
             return "## ページ 1\n本文"
         code, mock, _ = self.run_main(transcribe=flaky)
         self.assertEqual(code, 1)
