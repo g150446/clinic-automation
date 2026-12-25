@@ -248,6 +248,25 @@ class QueueTests(unittest.TestCase):
         self.notify.assert_not_called()
 
 
+class LLMChoiceTests(unittest.TestCase):
+    def test_reads_received_faxes_with_chatgpt_by_default_and_agy_when_chosen(self):
+        from capture_llm import AgyLLM
+        from fax_codex import Codex
+        with patch.dict("os.environ", {}, clear=False), patch("fax_movacal.executable", return_value="/bin/codex"):
+            import os
+            os.environ.pop("FAX_LLM", None)
+            from fax_movacal import llm_choice
+            self.assertEqual(llm_choice(), "codex")
+            self.assertIsInstance(MovacalQueue(Path("q"), RECEIVED, Mock(), None).reader(), Codex)
+        with patch.dict("os.environ", {"FAX_LLM": "agy"}):
+            from fax_movacal import llm_choice
+            queue = MovacalQueue(Path("q"), RECEIVED, Mock(), None, llm=llm_choice())
+            with queue.reader() as llm:
+                self.assertIsInstance(llm, AgyLLM)
+        with self.assertRaises(ValueError):
+            MovacalQueue(Path("q"), RECEIVED, Mock(), None, llm="openrouter")
+
+
 class SlackTests(unittest.TestCase):
     def test_queue_failure_does_not_repost_or_skip_other_attachments(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -255,12 +274,11 @@ class SlackTests(unittest.TestCase):
             state_path = root / "state.json"
             queue = Mock()
             queue.enqueue.side_effect = [OSError, None, None, None]
-            config = dict(OPENROUTER_API_KEY="fixture", SLACK_BOT_TOKEN="fixture",
-                          SLACK_CHANNEL_ID="fixture")
+            config = dict(llm="fixture", SLACK_BOT_TOKEN="fixture", SLACK_CHANNEL_ID="fixture")
             pdfs = [(1, "one.pdf", b"one"), (2, "two.pdf", b"two")]
-            args = SimpleNamespace(model="fixture", summary_model="fixture")
+            args = SimpleNamespace(llm=None)
             with patch("fax_watcher.transcribe", return_value="架空の全文"), \
-                    patch("fax_watcher.chat", return_value="要約"), \
+                    patch("fax_watcher.summarize", return_value="要約"), \
                     patch("fax_watcher.slack_post") as slack:
                 with self.assertRaises(OSError):
                     process_fax("1-10", RECEIVED, pdfs, root, args, config, {}, state_path, queue)

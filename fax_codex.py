@@ -106,7 +106,7 @@ class Codex:
                 break
         raise CodexUnavailable(f"Codex の {method} に失敗しました。")
 
-    def extract(self, prompt, images, schema):
+    def extract(self, prompt, images, schema, timeout=240):
         params = {
             "cwd": self.temp.name, "ephemeral": True, "sandbox": "read-only",
             "approvalPolicy": "never",
@@ -124,7 +124,7 @@ class Codex:
         turn = self.call("turn/start", {
             "threadId": thread_id, "input": inputs, "outputSchema": schema,
         })["turn"]
-        deadline = time.monotonic() + 240
+        deadline = time.monotonic() + timeout
         answer = None
         while time.monotonic() < deadline:
             message = self.receive(deadline)

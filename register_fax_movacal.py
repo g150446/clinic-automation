@@ -3,7 +3,7 @@
 
 fax_watcher.py と同じ MovacalQueue・キュー保存先（既定値 fax/movacal）と
 登録識別子（FAX-…）を使うため、同じメール由来の PDF は二重登録されない。
-FAX_MOVACAL_FROM・OPENROUTER_API_KEY・Slack の設定は不要。
+FAX_MOVACAL_FROM・Slack の設定は不要。
 
 実行には PyMuPDF が入った Python（例: .venv/bin/python）を使う。
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sys
 
-from fax_movacal import EhrBrowser, MovacalQueue, read_json, write_json
+from fax_movacal import EhrBrowser, MovacalQueue, llm_choice, read_json, write_json
 from fax_watcher import BASE_DIR, JST, load_env
 
 
@@ -68,6 +68,7 @@ def build_queue(queue_dir):
         browser,
         os.environ.get("CODEX_PATH"),
         os.environ.get("FAX_CODEX_MODEL") or None,
+        llm_choice(),
     )
 
 

@@ -1,5 +1,6 @@
 """Durable FAX-to-Movacal queue, isolated from mail and Slack delivery."""
 
+from contextlib import nullcontext
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -9,6 +10,7 @@ import re
 import subprocess
 import time
 
+from capture_llm import AgyLLM
 from fax_codex import Codex, executable
 from fax_documents import NeedsReview, extract_records, name_key
 from fetch_lolipop_mail import save_file
@@ -135,7 +137,9 @@ def find_caravan_patient(browser, name, number):
 class EhrBrowser:
     # Creating a 中断 regular-visit chart starts the chart and waits for its save.
     # Listing up to 300 patients reads three list pages.
-    TIMEOUTS = {"regular_create": 420, "recent_patients": 240, "create": 300}
+    # Preparing a prescription FAX reads up to 12 documents; sending waits for the history.
+    TIMEOUTS = {"regular_create": 420, "recent_patients": 240, "create": 300,
+                "prescription_fax_prepare": 300, "prescription_fax_send": 180}
     # ehr-browser's stderr: which save stage was reached and which dialogs appeared.
     LOG = Path(os.environ.get("EHR_BROWSER_LOG") or Path(__file__).resolve().parent / "ehr-browser.log")
 
@@ -198,13 +202,28 @@ class EhrBrowser:
             pass
 
 
+def llm_choice():
+    """.env の FAX_LLM（省略時は codex = ChatGPT のプラン）。"""
+    return (os.environ.get("FAX_LLM") or "codex").strip()
+
+
 class MovacalQueue:
-    def __init__(self, root, start, browser, codex_path, codex_model=None):
+    def __init__(self, root, start, browser, codex_path, codex_model=None, llm="codex"):
+        """llm: 受信した FAX を読み取る CLI。codex（ChatGPT のプラン、既定）か agy（Antigravity）。"""
+        if llm not in ("codex", "agy"):
+            raise ValueError(f"FAX_LLM は codex か agy です（{llm!r}）。")
         self.root = root
         self.start = start
         self.browser = browser
         self.codex_path = codex_path
         self.codex_model = codex_model
+        self.llm = llm
+
+    def reader(self):
+        """FAX の読み取りに使う LLM（with で使う）。Codex は1件の FAX で1つのセッションを使い回す。"""
+        if self.llm == "agy":
+            return nullcontext(AgyLLM(os.environ.get("AGY_PATH"), os.environ.get("FAX_AGY_MODEL") or None))
+        return Codex(executable("codex", self.codex_path), self.codex_model)
 
     @classmethod
     def from_env(cls, out_dir):
@@ -223,15 +242,18 @@ class MovacalQueue:
             raise ValueError("モバカルの医院名・URLを確認してください。")
         browser = EhrBrowser(os.environ.get("EHR_BROWSER_PATH"), base, clinic)
         return cls(out_dir / "movacal", start, browser, os.environ.get("CODEX_PATH"),
-                   os.environ.get("FAX_CODEX_MODEL") or None)
+                   os.environ.get("FAX_CODEX_MODEL") or None, llm_choice())
 
     def check(self):
         import pymupdf  # noqa: F401 — require the rasterizer under the launchd Python
         status = self.browser.run("check")["status"]
         if status != "ok":
             return status
-        with Codex(executable("codex", self.codex_path), self.codex_model):
-            pass
+        if self.llm == "agy":
+            executable("agy", os.environ.get("AGY_PATH"))
+        else:
+            with Codex(executable("codex", self.codex_path), self.codex_model):
+                pass
         return status
 
     def enqueue(self, uid_key, part, received, pdf_path):
@@ -293,8 +315,8 @@ class MovacalQueue:
         job.pop("last_error", None)
         directory = path.with_suffix("")
         if "records" not in job:
-            with Codex(executable("codex", self.codex_path), self.codex_model) as codex:
-                records, review = extract_records(Path(job["pdf"]), directory, job["reference"], codex)
+            with self.reader() as llm:
+                records, review = extract_records(Path(job["pdf"]), directory, job["reference"], llm)
             job["records"] = records
             if review:
                 job.setdefault("reviews", []).append("extraction")

@@ -4,6 +4,7 @@
 - 普通の表は GFM 表、結合セルのある表は HTML の <table>（rowspan/colspan）で書く。
 - 同名の .md がある PDF は変換しない（--force で作り直す）。
 - Slack 通知・モバカル登録・fax/state.json の更新はしない。
+- 文字起こしには ChatGPT（Codex CLI）か Antigravity（agy）のサブスクリプションを使う（.env の FAX_LLM、既定は codex）。
 """
 
 import argparse
@@ -12,9 +13,10 @@ from pathlib import Path
 import re
 import sys
 
-from fax_watcher import BASE_DIR, JST, load_env, required_env
+from fax_watcher import BASE_DIR, JST, load_env
 from fetch_lolipop_mail import save_file
-from read_pdf_with_gemini import DEFAULT_MODEL, transcribe
+from capture_llm import fax_from_env
+from read_pdf_with_llm import transcribe
 
 
 FAX_PROMPT = """添付PDF（FAX）の全ページを、原文の言語のままページ順に全文文字起こしし、Markdownで出力してください。
@@ -72,12 +74,12 @@ def to_markdown(pdf_path, body):
     return f"{title}\n\n- 元ファイル: {pdf_path.name}\n\n{body.rstrip()}\n"
 
 
-def convert(pdfs, model, api_key, log=print):
+def convert(pdfs, llm, log=print):
     converted, failed = [], []
     for index, pdf in enumerate(pdfs, start=1):
         log(f"[{index}/{len(pdfs)}] {pdf}")
         try:
-            body = transcribe(pdf, model, api_key, prompt=FAX_PROMPT)
+            body = transcribe(pdf, llm, prompt=FAX_PROMPT)
             md_path = pdf.with_suffix(".md")
             save_file(md_path, to_markdown(pdf, body).encode("utf-8"))
         except (OSError, ValueError) as exc:
@@ -97,7 +99,7 @@ def main(argv=None):
     parser.add_argument("--days", type=int, help="受信日フォルダーが今日から何日前以降のものだけを対象にする")
     parser.add_argument("--force", action="store_true", help="既存の .md も作り直す")
     parser.add_argument("--dry-run", action="store_true", help="変換せず、対象を表示するだけ")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="文字起こしのモデルID（既定値 %(default)s）")
+    parser.add_argument("--llm", choices=("codex", "agy"), help="使う CLI（省略時は FAX_LLM、さらに省略時は codex）")
     args = parser.parse_args(argv)
     if args.days is not None and args.days < 0:
         parser.error("--days には 0 以上を指定してください。")
@@ -121,8 +123,11 @@ def main(argv=None):
         print(f"変換対象はありません（.md あり {skipped} 件）。")
         return 0
 
-    api_key = required_env("OPENROUTER_API_KEY")
-    converted, failed = convert(targets, args.model, api_key)
+    try:
+        llm = fax_from_env(args.llm)
+    except ValueError as exc:
+        parser.error(str(exc))
+    converted, failed = convert(targets, llm)
     print(f"変換 {len(converted)} 件、スキップ {skipped} 件、失敗 {len(failed)} 件")
     for pdf, exc in failed:
         print(f"  失敗: {pdf}: {exc}", file=sys.stderr)
